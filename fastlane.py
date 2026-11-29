@@ -51,6 +51,14 @@ NX_SUPPRESS = 3600          # 端末単位の再送抑制: 1時間
 CANARY_DOMAIN = dw.CANARY_DOMAIN
 
 
+def _is_reverse_domain(domain):
+    """PTR 逆引きドメインか。逆引きは「レコードが無い」が正常な答えで
+    NXDOMAIN が構造的に多発するため、NX バースト（前方引きの DGA 型を
+    狙う検知）の集計からは丸ごと除外する。"""
+    d = domain.rstrip(".").lower()
+    return d.endswith(".in-addr.arpa") or d.endswith(".ip6.arpa")
+
+
 # ------------------------------------------------------------------ 抑制
 
 def _state_file():
@@ -152,6 +160,8 @@ def find_nx_burst(pairs, info, ip_mac, suppressed, now):
     per = {}
     nx_domains = {}
     for (ip, domain), (count, nx, _f, _l) in pairs.items():
+        if _is_reverse_domain(domain):
+            continue
         a = per.setdefault(ip, [0, 0])
         a[0] += count
         a[1] += nx
