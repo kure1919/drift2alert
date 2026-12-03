@@ -1,10 +1,10 @@
 [Unit]
-Description=Run dns_watch every 30 minutes
+Description=Run drift2alert every 30 minutes
 
 [Timer]
 OnCalendar=*:7,37
 Persistent=true
-Unit=lanlookout.service
+Unit=drift2alert.service
 
 [Install]
 WantedBy=timers.target

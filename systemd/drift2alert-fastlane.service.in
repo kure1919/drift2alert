@@ -1,5 +1,5 @@
 [Unit]
-Description=Pi-hole DNS baseline watch (dns_watch.py)
+Description=drift2alert fast lane: canary + NX burst (fastlane.py)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,4 +7,4 @@ Wants=network-online.target
 Type=oneshot
 User=__USER__
 WorkingDirectory=__INSTALL_DIR__
-ExecStart=/usr/bin/python3 __INSTALL_DIR__/dns_watch.py
+ExecStart=/usr/bin/python3 __INSTALL_DIR__/fastlane.py

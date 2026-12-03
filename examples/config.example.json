@@ -1,5 +1,5 @@
 {
- "_comment": "dns_watch configuration. Place at ~/.config/lanlookout/config.json (or set DNS_WATCH_CONFIG). Nextcloud credentials do NOT belong here; see nextcloud-config.example.json.",
+ "_comment": "drift2alert configuration. Place at ~/.config/drift2alert/config.json (or set DRIFT2ALERT_CONFIG). Nextcloud credentials do NOT belong here; see nextcloud-config.example.json.",
  "activeban": {
   "_comment": "Optional bridge to activeban. Only dangerous signals (report_kinds) and the canary probe are reported; NEW_PAIR / NEW_CLIENT are discovery signals and are never reported. ssh_host is the activeban host's forced-command account.",
   "canary": true,
@@ -14,7 +14,7 @@
  },
  "arp_learn": true,
  "arp_sweep": true,
- "device_names_path": "~/.config/lanlookout/device_names.json",
+ "device_names_path": "~/.config/drift2alert/device_names.json",
  "ftl_db": "/srv/pi-hole/etc-pihole/pihole-FTL.db",
  "hourly_retention_days": 40,
  "ignore_clients": [],
@@ -27,7 +27,7 @@
   "_comment": "Optional threat-intel matching (INTEL findings). Use high-precision malware/C2/phishing domain feeds only - a hit is reported to activeban as trigger 'intel' when INTEL is in report_kinds. The list file (one domain per line) is refreshed daily by intel_fetch.py from intel_sources.",
   "enabled": false,
   "name": "urlhaus+openphish",
-  "path": "~/.config/lanlookout/intel_domains.txt"
+  "path": "~/.config/drift2alert/intel_domains.txt"
  },
  "kuma": {
   "_comment": "Optional Uptime Kuma push heartbeat. After each successful main-lane run, a GET is sent to push_url (the Push monitor URL from Kuma, without query parameters). If pushes stop, Kuma raises the 'monitor is dead' alert. Empty/absent disables. The fast lane never pushes - it must not mask a main-lane death.",
@@ -42,6 +42,6 @@
  ],
  "retention_days": 180,
  "ssh_user": "ansible",
- "state_path": "~/.local/state/dns-watch/state.db",
+ "state_path": "~/.local/state/drift2alert/state.db",
  "use_sudo": false
 }

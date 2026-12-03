@@ -22,7 +22,7 @@ seriously.
 
 ## Scope notes
 
-lanlookout is a read-only monitor. It assumes the host it runs on and
+drift2alert is a read-only monitor. It assumes the host it runs on and
 its SSH access to the Pi-hole nodes are trusted local components.
 The only outbound actions it takes are posting notifications and —
 when the operator enables the bridge — reporting events to the

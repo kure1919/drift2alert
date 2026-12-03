@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pihole_collect.py — Pi-hole FTL DB から集計済みクエリ統計を取り出す（読み取り専用）。
 
-監視ホスト側の dns_watch.py が ssh 経由で標準入力に流し込み、各ノード上で実行する。
+監視ホスト側の drift2alert.py が ssh 経由で標準入力に流し込み、各ノード上で実行する。
 ノード側にファイルを置く必要はない。
 
 使い方:

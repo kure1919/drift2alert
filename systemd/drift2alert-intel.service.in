@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh the lanlookout threat-intel domain list (intel_fetch.py)
+Description=Refresh the drift2alert threat-intel domain list (intel_fetch.py)
 After=network-online.target
 Wants=network-online.target
 

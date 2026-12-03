@@ -1,4 +1,6 @@
-# lanlookout
+# drift2alert
+
+**drift2alert — 備えよ常に** (*be prepared, always*)
 
 A **read-only baseline anomaly monitor for a home LAN** — the
 lookout on the wall. Today its sensor is DNS (Pi-hole); the design
@@ -17,12 +19,16 @@ It can also *report* its dangerous signals to
 companion ban controller — but that is an optional output, not its
 identity. activeban's side of the contract is deliberately generic:
 any detector that reports in the documented JSON shape can drive it,
-and lanlookout is simply one such detector.
+and drift2alert is simply one such detector.
 
 > **Status: experimental "utakata" project** — *utakata* (泡沫) is foam
 > on water: here today, gone tomorrow. Built for the author's own home,
 > published in case it is useful to someone. Maintenance is best-effort
 > and may stop at any time. No promotion, no roadmap.
+
+> **Renamed:** this project was called *lanlookout* until December
+> 2026. It was renamed to avoid confusion with an unrelated project
+> of the same name — see [Related projects](#related-projects).
 
 ## What it detects
 
@@ -88,7 +94,7 @@ lane only shortens the tripwire's detection latency.
 
 ## How it collects
 
-Nothing is installed on the Pi-hole nodes. Every run, `dns_watch.py`
+Nothing is installed on the Pi-hole nodes. Every run, `drift2alert.py`
 pushes `pihole_collect.py` over SSH to each node; the collector reads
 the Pi-hole FTL database **read-only** and returns aggregates (pairs,
 hourly counts) as JSON. Raw queries never leave the node. Multiple
@@ -121,7 +127,7 @@ If the activeban bridge is enabled, the whole response chain can be
 tested end to end (DNS observation → detection → report → ban → LLM
 review → release) with no new listener: open
 `http://canary.activeban.invalid/` on any device that uses the
-Pi-hole. The lookup fails (`.invalid` never resolves); lanlookout
+Pi-hole. The lookup fails (`.invalid` never resolves); drift2alert
 sees the query and reports it as `trigger: "canary"`, TTL 300 s.
 Without the bridge, the probe name is just an ordinary failed lookup
 and nothing is reported.
@@ -132,7 +138,7 @@ The probe's design and the receiving side are specified in §7
 
 ## Companions in this repo
 
-- `dns_watch.py` — the monitor (single file, stdlib only)
+- `drift2alert.py` — the monitor (single file, stdlib only)
 - `pihole_collect.py` — the on-node collector (read-only FTL queries)
 - `dns_audit.py` — a one-shot full-history audit: cross-checks the
   whole FTL retention window (e.g. 91 days) against threat-intel and
@@ -155,11 +161,11 @@ the rest is the same either way.
    node(s) for a user that can read the FTL database (or use sudo:
    `use_sudo`).
 2. Copy `examples/config.example.json` to
-   `~/.config/lanlookout/config.json` and set `nodes`, `ssh_user`,
-   `ftl_db`. (`DNS_WATCH_CONFIG` overrides the path.)
+   `~/.config/drift2alert/config.json` and set `nodes`, `ssh_user`,
+   `ftl_db`. (`DRIFT2ALERT_CONFIG` overrides the path.)
 3. Optionally copy `examples/nextcloud-config.example.json` to
-   `~/.config/lanlookout/nextcloud.json` (or set
-   `DNS_WATCH_NEXTCLOUD_CONFIG`) for Talk notifications; without it,
+   `~/.config/drift2alert/nextcloud.json` (or set
+   `DRIFT2ALERT_NEXTCLOUD_CONFIG`) for Talk notifications; without it,
    findings are printed to stdout.
 4. Optionally create `device_names.json` (MAC → human name, see
    `examples/device_names.example.json`) so notifications say
@@ -169,12 +175,12 @@ the rest is the same either way.
 5. Seed the baseline (no notifications are sent):
 
    ```sh
-   python3 dns_watch.py --bootstrap   # builds 30 days of baseline
-   python3 dns_watch.py --dry-run     # preview what would fire now
-   python3 dns_watch.py               # a normal run
+   python3 drift2alert.py --bootstrap   # builds 30 days of baseline
+   python3 drift2alert.py --dry-run     # preview what would fire now
+   python3 drift2alert.py               # a normal run
    ```
 
-6. Run it every 30 minutes (the `lanlookout.timer` unit template is
+6. Run it every 30 minutes (the `drift2alert.timer` unit template is
    in `systemd/`; `install.sh` generates the real unit from it).
    If notification delivery fails, the run exits non-zero **without
    advancing state**, so the next run retries — alerts are not lost.
@@ -184,9 +190,9 @@ the rest is the same either way.
    [activeban's integration guide](https://github.com/kure1919/activeban/blob/main/docs/integration.md)),
    and deploy the receiver there. Start with the canary: query
    `canary.activeban.invalid` from a test device and watch the full
-   loop fire. lanlookout works exactly the same with this left off.
+   loop fire. drift2alert works exactly the same with this left off.
 
-Thresholds are constants at the top of `dns_watch.py`, with comments
+Thresholds are constants at the top of `drift2alert.py`, with comments
 explaining how each was chosen. Device identity, alert suppression
 windows, and the ignore lists (`ignore_clients`,
 `ignore_new_pair`, `ignore_domain_patterns`) are all in the config
@@ -198,6 +204,16 @@ A household's DNS history is sensitive. The state database directory
 is created mode `0700`, raw queries never leave the Pi-hole nodes, and
 the real config / registry / state files are all in `.gitignore`.
 What you do with the aggregates is your responsibility.
+
+## Related projects
+
+- [lanlookout](https://github.com/sarat03/lanlookout) by sarat03 —
+  an unrelated project that shares this project's former name. It is
+  a LAN discovery and identification tool with a Web UI, and it also
+  checks internet health. drift2alert is a different shape: a DNS-only
+  sensor that learns each device's DNS baseline and reports
+  deviations from it. This project was renamed (lanlookout →
+  drift2alert) so the two are not confused with each other.
 
 ## License
 
