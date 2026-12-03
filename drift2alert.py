@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dns_watch.py — Pi-hole 2台の DNS クエリを監視ホストに集約し、端末別ベースライン
+"""drift2alert.py — Pi-hole 2台の DNS クエリを監視ホストに集約し、端末別ベースライン
 からの逸脱を検知して Nextcloud Talk に通知する。読み取り専用。
 
 運用型:
@@ -25,8 +25,8 @@
 読み取りで集計した結果 (JSON) だけを受け取る。ノード側への常駐物はない。
 
 設定は2ファイルに分ける:
-  1. dns_watch 固有: ~/.config/lanlookout/config.json
-     （環境変数 DNS_WATCH_CONFIG で変更可。読めなければ全項目が既定値）
+  1. drift2alert 固有: ~/.config/drift2alert/config.json
+     （環境変数 DRIFT2ALERT_CONFIG で変更可。読めなければ全項目が既定値）
      キー:
        nodes            対象ノード            既定: ["pihole1", "pihole2"]
        ssh_user         ssh ユーザー          既定: "ansible"
@@ -34,7 +34,7 @@
        ftl_db           ノード上の FTL DB パス
                         既定: /srv/pi-hole/etc-pihole/pihole-FTL.db
        state_path       監視ホスト側 state DB のパス
-                        既定: ~/.local/state/dns-watch/state.db
+                        既定: ~/.local/state/drift2alert/state.db
                         （git 管理下には置かない。ディレクトリは自動生成）
        ignore_new_pair  NEW_PAIR 検知から外す端末のリスト。
                         ポイ活端末のように毎日新しいドメインを引くのが
@@ -42,25 +42,25 @@
        activeban        activeban への橋渡し設定（任意・既定は無効）。
                         enabled / ssh_host / ssh_key / report_kinds
                         （既定 ["NX_SPIKE"]）/ ttl_seconds / canary。
-                        dns_watch は読み取り専用のまま、危険シグナルと
+                        drift2alert は読み取り専用のまま、危険シグナルと
                         カナリアだけを SSH 越しに report する。
        intel            脅威インテル突き合わせ（任意・既定は無効）。
                         enabled / path（1行1ドメインのリスト）/ name。
                         リストの取得・更新は intel_fetch.py が担う。
        new_pair_burst_threshold
                         NEW_PAIR_BURST とみなす 24h 新規宛先数。既定 30。
-  2. Nextcloud 共通: ~/.config/lanlookout/nextcloud.json
+  2. Nextcloud 共通: ~/.config/drift2alert/nextcloud.json
      nextcloud_url / talk_token / username / app_password のみを持つ。
      他の監視ツールと共有できる
-     （環境変数 DNS_WATCH_NEXTCLOUD_CONFIG で変更可。
+     （環境変数 DRIFT2ALERT_NEXTCLOUD_CONFIG で変更可。
        読めなければ Talk には送らず標準出力のみ＝安全側に倒れる）。
 
 使い方:
-  dns_watch.py --bootstrap   初回のみ: 過去 30 日で state を種まき（通知しない）
-  dns_watch.py --dry-run     検知結果のプレビュー（alerts の抑制を見ず、
+  drift2alert.py --bootstrap   初回のみ: 過去 30 日で state を種まき（通知しない）
+  drift2alert.py --dry-run     検知結果のプレビュー（alerts の抑制を見ず、
                              記録もしない。検証用）
-  dns_watch.py --label [IP]  名前解決の確認だけ（検知 state は進めない）
-  dns_watch.py               通常実行
+  drift2alert.py --label [IP]  名前解決の確認だけ（検知 state は進めない）
+  drift2alert.py               通常実行
 """
 
 import argparse
@@ -128,14 +128,14 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 COLLECTOR = os.path.join(SCRIPT_DIR, "pihole_collect.py")
 
 def _default_config_path():
-    return os.path.expanduser("~/.config/lanlookout/config.json")
+    return os.path.expanduser("~/.config/drift2alert/config.json")
 
 
-CONFIG_PATH = os.environ.get("DNS_WATCH_CONFIG") or _default_config_path()
+CONFIG_PATH = os.environ.get("DRIFT2ALERT_CONFIG") or _default_config_path()
 
 
 def _load_config():
-    """dns_watch 専用 config.json を読む。無ければ全項目が既定値。
+    """drift2alert 専用 config.json を読む。無ければ全項目が既定値。
 
     ただし「ファイルはあるが JSON として壊れている」場合は既定値で
     黙って走らない。ノード名等が既定に落ちて無関係な所で落ちるより、
@@ -148,7 +148,7 @@ def _load_config():
                 cfg = json.load(f)
         except Exception as e:
             raise SystemExit(
-                "dns_watch: config が読めない (%s): %s" % (CONFIG_PATH, e)
+                "drift2alert: config が読めない (%s): %s" % (CONFIG_PATH, e)
             )
     return {
         "nodes": cfg.get("nodes", ["pihole1", "pihole2"]),
@@ -156,8 +156,8 @@ def _load_config():
         "use_sudo": bool(cfg.get("use_sudo", False)),
         "ftl_db": cfg.get("ftl_db", "/srv/pi-hole/etc-pihole/pihole-FTL.db"),
         "state_path": os.environ.get(
-            "DNS_WATCH_STATE",
-            os.path.expanduser(cfg.get("state_path", "~/.local/state/dns-watch/state.db")),
+            "DRIFT2ALERT_STATE",
+            os.path.expanduser(cfg.get("state_path", "~/.local/state/drift2alert/state.db")),
         ),
         "ignore_new_pair": set(cfg.get("ignore_new_pair", [])),
         # NEW_PAIR から外すドメイン族。"*.example.com" で配下すべて、
@@ -173,7 +173,7 @@ def _load_config():
             "enabled": bool((cfg.get("intel") or {}).get("enabled", False)),
             "path": os.path.expanduser(
                 (cfg.get("intel") or {}).get(
-                    "path", "~/.config/lanlookout/intel_domains.txt")),
+                    "path", "~/.config/drift2alert/intel_domains.txt")),
             "name": str((cfg.get("intel") or {}).get("name", "intel feed")),
         },
         # 新規宛先バースト（NEW_PAIR_BURST）とみなす 24h 新規宛先数。
@@ -195,7 +195,7 @@ def _load_config():
         # FTL は DHCP サーバーではないのでホスト名をほぼ学習できない。
         # 一度同定した端末はここに書けば通知にその名前が出る。
         "device_names_path": os.path.expanduser(
-            cfg.get("device_names_path", "~/.config/lanlookout/device_names.json")
+            cfg.get("device_names_path", "~/.config/drift2alert/device_names.json")
         ),
         # 監視ホスト自身の ARP テーブルから IP->MAC を学習する。
         # Docker 版 FTL からは実 MAC が見えないための代替経路。
@@ -213,7 +213,7 @@ def _load_config():
         # は実行時に捨てる（ベースラインは最近の姿であって生涯記録ではない）。
         "retention_days": int(cfg.get("retention_days", 180)),
         "hourly_retention_days": int(cfg.get("hourly_retention_days", 40)),
-        # activeban への橋渡し（任意・既定は無効）。dns_watch は読み取り
+        # activeban への橋渡し（任意・既定は無効）。drift2alert は読み取り
         # 専用のまま、危険シグナルだけを SSH forced-command 経由で
         # activeban に report する。NEW_PAIR / NEW_CLIENT は発見
         # シグナルなので report 対象にしない（自動バンの契機にしない）。
@@ -1051,7 +1051,7 @@ def check_night(conn, now):
 
 
 # ---------------------------------------------------------------- activeban 橋渡し
-# dns_watch は読み取り専用の検知器のまま、危険シグナルだけを activeban に
+# drift2alert は読み取り専用の検知器のまま、危険シグナルだけを activeban に
 # report する（append-only の一方向）。執行と検証は activeban 側の仕事で、
 # ここでは「定量的な根拠（recent）と普段の様子（baseline）」を同梱する。
 # NEW_PAIR / NEW_CLIENT は発見シグナルなので対象にしない。
@@ -1581,8 +1581,8 @@ def flush_bridge_outbox(conn):
 
 # ---------------------------------------------------------------- 通知
 NEXTCLOUD_CONFIG_PATH = os.environ.get(
-    "DNS_WATCH_NEXTCLOUD_CONFIG",
-    os.path.expanduser("~/.config/lanlookout/nextcloud.json"),
+    "DRIFT2ALERT_NEXTCLOUD_CONFIG",
+    os.path.expanduser("~/.config/drift2alert/nextcloud.json"),
 )
 
 
@@ -1790,7 +1790,7 @@ def run(now, bootstrap=False, dry_run=False):
             # （以前は no-findings 分岐だけ dry_run を見ておらず、カナリア
             # 経由で本物の BAN を飛ばし得た。ここで一元化して防ぐ。）
             if findings:
-                print("[dns_watch] DNSベースライン逸脱を検知\n"
+                print("[drift2alert] DNSベースライン逸脱を検知\n"
                       + "\n".join(f[3] for f in findings))
             conn.commit()
             return 0
@@ -1812,17 +1812,17 @@ def run(now, bootstrap=False, dry_run=False):
         try:
             flush_talk_spool()
         except Exception as e:
-            print("dns_watch: Talk spool flush failed: %s" % e,
+            print("drift2alert: Talk spool flush failed: %s" % e,
                   file=sys.stderr)
             talk_ok = False
         if findings:
-            message = ("[dns_watch] DNSベースライン逸脱を検知\n"
+            message = ("[drift2alert] DNSベースライン逸脱を検知\n"
                        + "\n".join(f[3] for f in findings))
             if talk_ok:
                 try:
                     post_talk(message)
                 except Exception as e:
-                    print("dns_watch: Talk POST failed, spooled: %s" % e,
+                    print("drift2alert: Talk POST failed, spooled: %s" % e,
                           file=sys.stderr)
                     spool_talk(message, now)
                     talk_ok = False
@@ -1855,7 +1855,7 @@ def push_kuma_heartbeat():
         with urllib.request.urlopen(full, timeout=5) as resp:
             resp.read()
     except Exception as e:
-        print("dns_watch: Kuma push failed: %s" % e, file=sys.stderr)
+        print("drift2alert: Kuma push failed: %s" % e, file=sys.stderr)
 
 
 def cmd_labels(now, only_ip=None):
@@ -1901,7 +1901,7 @@ def main():
             return cmd_labels(now, args.label or None)
         return run(now, bootstrap=args.bootstrap, dry_run=args.dry_run)
     except Exception as e:  # 収集の失敗は state を進めず exit 2
-        print("dns_watch: %s" % e, file=sys.stderr)
+        print("drift2alert: %s" % e, file=sys.stderr)
         return 2
 
 

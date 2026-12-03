@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the drift2alert fast lane every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Unit=drift2alert-fastlane.service
+
+[Install]
+WantedBy=timers.target

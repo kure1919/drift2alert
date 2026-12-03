@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""lanlookout fast lane: canary + NX-burst detection on a short window.
+"""drift2alert fast lane: canary + NX-burst detection on a short window.
 
-The main dns_watch run is a 30-minute batch over a 25-hour window: good
+The main drift2alert run is a 30-minute batch over a 25-hour window: good
 for baselines, but a tripwire signal (the activeban canary) or a sudden
 NXDOMAIN burst (DGA-style behaviour) should not wait for it. This script
 reuses the same collector and the same activeban bridge, but looks only
@@ -25,7 +25,7 @@ releases on Talk). The main lane will usually re-report the same
 canary later from its own window; that is harmless (a duplicate ban
 extends the TTL, a protected MAC is refused again).
 
-Config: the same lanlookout config.json as dns_watch (the activeban
+Config: the same config.json as the main lane (the activeban
 section gates everything). Usage: fastlane.py [--dry-run]
 """
 
@@ -38,7 +38,7 @@ import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location(
-    "dns_watch", os.path.join(_HERE, "dns_watch.py"))
+    "drift2alert", os.path.join(_HERE, "drift2alert.py"))
 dw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dw)
 

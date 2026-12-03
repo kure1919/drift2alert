@@ -1,10 +1,10 @@
 [Unit]
-Description=Refresh the lanlookout intel list daily
+Description=Refresh the drift2alert intel list daily
 
 [Timer]
 OnCalendar=*-*-* 05:17
 Persistent=true
-Unit=lanlookout-intel.service
+Unit=drift2alert-intel.service
 
 [Install]
 WantedBy=timers.target

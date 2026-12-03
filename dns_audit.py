@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""dns_audit.py — dns_watch ベースラインの一回きり静的監査（読み取り専用）。
+"""dns_audit.py — drift2alert ベースラインの一回きり静的監査（読み取り専用）。
 
-dns_watch は「端末ごとの平常からの逸脱」を見る仕組みなので、ベースライン
+drift2alert は「端末ごとの平常からの逸脱」を見る仕組みなので、ベースライン
 確立時点で既に乗っ取られて安定している端末は原理的に検知できない。
 このスクリプトは蓄積されたベースライン自体を監査する一回きりの道具:
 
-  1. dns_watch と同じ収集経路（ssh + pihole_collect.py）で、FTL DB の
+  1. drift2alert と同じ収集経路（ssh + pihole_collect.py）で、FTL DB の
      全履歴（--days 指定時はその日数分）の (端末 x ドメイン) ペアを取る。
   2. 脅威インテル（ドメインリスト）と照合する（完全一致＋親ドメイン遡り）。
   3. 構造的な特徴でスクリーニングする:
@@ -24,12 +24,12 @@ state DB には書かない。通知もしない。判定は決定的処理の�
 メモリ設計（重要）: 監視ホストは低メモリ（1GB RAM 級）を想定する。全履歴を一括で抱える作りは
 成立しない（実際に凍らせた）。v2 は:
   - ノードごとに収集し、ペア集計へ取り込んだら生レスポンスを捨てる
-  - dns_watch.collect_all は使わない（hourly の合算は監査に不要）
+  - drift2alert.collect_all は使わない（hourly の合算は監査に不要）
   - 保持するのはペア集計・ドメイン統計・所見だけ
 それでもインテル全件（HaGeZi TIF 約230万件）とペア集計で数百MB は使う。
 大きなインテルリストで実行する前には、監視ホストのメモリに余裕を持たせること。
 
-使い方（監視ホスト上、dns_watch.py と同じディレクトリで）:
+使い方（監視ホスト上、drift2alert.py と同じディレクトリで）:
   python3 dns_audit.py                      # 全履歴、./intel/*.txt を使用
   python3 dns_audit.py --days 30 --intel tif.txt --intel urlhaus.txt
 """
@@ -44,7 +44,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import dns_watch  # 収集・設定・ラベル付けを再利用する
+import drift2alert  # 収集・設定・ラベル付けを再利用する
 
 JST = timezone(timedelta(hours=9))
 DAY = 86400
@@ -188,9 +188,9 @@ def collect_pairs(start, end):
     """
     pairs = {}
     info = {}
-    for node in dns_watch.CONFIG["nodes"]:
+    for node in drift2alert.CONFIG["nodes"]:
         print("collecting %s ..." % node, flush=True)
-        data = dns_watch.collect(node, start, end)
+        data = drift2alert.collect(node, start, end)
         for ip, entry in (data.get("client_info") or {}).items():
             cur = info.setdefault(ip, {"name": "", "mac": ""})
             if entry.get("name"):
@@ -218,7 +218,7 @@ def collect_pairs(start, end):
 
 # ---------------------------------------------------------------- ラベル
 def _make_labeler(client_info):
-    """dns_watch と同じ 'IP (名前, MAC)' 表記を返す関数を作る。
+    """drift2alert と同じ 'IP (名前, MAC)' 表記を返す関数を作る。
 
     state DB は読み取り専用で開く（監査は state を進めない）。
     開けない環境では収集結果の client_info で代替する。
@@ -226,9 +226,9 @@ def _make_labeler(client_info):
     cache = {}
     conn = None
     try:
-        dns_watch.DEVICE_NAMES.update(dns_watch._load_device_names())
+        drift2alert.DEVICE_NAMES.update(drift2alert._load_device_names())
         conn = sqlite3.connect(
-            "file:%s?mode=ro" % dns_watch.CONFIG["state_path"], uri=True
+            "file:%s?mode=ro" % drift2alert.CONFIG["state_path"], uri=True
         )
     except Exception:
         conn = None
@@ -239,7 +239,7 @@ def _make_labeler(client_info):
         text = None
         if conn is not None:
             try:
-                text = dns_watch.client_label(conn, client)
+                text = drift2alert.client_label(conn, client)
             except Exception:
                 text = None
         if not text:
@@ -269,10 +269,10 @@ def run_audit(start, end, intel_paths, out_path, section_max, small_max_pairs=SM
     first_all = min(v[2] for v in pairs.values())
     last_all = max(v[3] for v in pairs.values())
     window_days = max(1.0, (last_all - first_all) / DAY)
-    # 機器らしい端末の目安は dns_watch の NEW_PAIR 基準（30日で N ペア）を
+    # 機器らしい端末の目安は drift2alert の NEW_PAIR 基準（30日で N ペア）を
     # 監査ウィンドウの日数で比例換算する
     machine_max_pairs = int(
-        dns_watch.CONFIG["new_pair_max_client_pairs"] * window_days / 30.0
+        drift2alert.CONFIG["new_pair_max_client_pairs"] * window_days / 30.0
     )
 
     intel = set()
