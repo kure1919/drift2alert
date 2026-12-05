@@ -722,15 +722,28 @@ def _identity_ips(conn, identity):
 def _identity_known_since(conn, identity):
     """その MAC が最初に観測された時刻。MAC identity でなければ None。
 
-    観測の記録である ip_mac.first_seen だけを見る。
-    ip_mac_history の valid_from は「区間の境界の推定」であって観測
-    時刻ではない: IP の持ち主が替わった時、新しい MAC の区間は旧
-    MAC の最終確認時刻から開くため、それを初観測として使うと新しい
-    MAC の年齢が過去にずれる（R04 の継承漏れ）。ip_mac.first_seen は
-    (IP, MAC) の組ごとに保たれるので、再割当でも水増ししない。
+    身元年齢の正は id_clients.first_seen（identity キーの行）。
+    ip_mac は IP キーの表でしかない: MAC-A が IP-1 から IP-2 へ
+    移り、後から MAC-B が IP-1 を取ると、(IP-1, A) の行は B で
+    上書きされ、A の最古の証拠が消えて A の年齢が IP-2 の行まで
+    若返ってしまう（R11）。id_clients は identity ごとに first_seen
+    を MIN で保ち続けるので、IP の移動では動かない。再割当で新しい
+    MAC が現れた場合も、その MAC の id_clients 行は自分自身の初回
+    merge から始まるため、IP の年齢を継承することはない（R04）。
+    なお ip_mac_history の valid_from は「区間の境界の推定」であって
+    観測時刻ではないので、年齢には使わない（同じく R04）。
+
+    id_clients に行が無い identity（id_clients 導入前の DB 等）は、
+    ip_mac の (IP, MAC) 組ごとの first_seen にフォールバックする。
     """
     if not identity.startswith("mac:"):
         return None
+    row = conn.execute(
+        "SELECT first_seen FROM id_clients WHERE identity = ?",
+        (identity,),
+    ).fetchone()
+    if row and row[0] is not None:
+        return row[0]
     mac = identity[4:]
     row = conn.execute(
         "SELECT MIN(first_seen) FROM ip_mac WHERE mac = ?", (mac,)
@@ -750,48 +763,52 @@ def _scope_for_ip(ip):
     return _SCOPE_MAP.scope_for(ip)
 
 
-def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
-                              first_ts, last_ts):
-    """未解決バケットへ1ペア分を集約する（同一キーは1行を更新し続ける）。
+def _replace_unresolved_bucket(conn, scope, ip, domains, first_ts,
+                               last_ts):
+    """未解決バケットの要約を、今回の収集ウィンドウの全集計で置き換える。
 
-    件数の意味論は pairs / hourly と同じ「直近ウィンドウの集約値」
-    （R05）: ドメインごとの件数は今回の収集ウィンドウの値で置き換え、
-    query_count は要約全体の合計として再計算する。同じログを再収集
-    しても件数は増えず、新しいログが入った時だけウィンドウの定義に
-    従って変化する（加算式だと25時間窓の再収集のたびに膨らむ）。
-    first_seen は保持データの中で最初に観測した時刻として MIN を保つ。
+    domains は {domain: [count, first_ts]} で、このウィンドウに現れた
+    ドメイン全部。件数の意味論は pairs / hourly と同じ「直近ウィンドウ
+    の集約値」（R05）で、バケット単位で丸ごと置き換える（R12）:
+    同じログを再収集しても件数は増えず、ウィンドウから消えたドメイン
+    は要約からも消える。残ったドメインの first_seen だけは前回の要約
+    から引き継いで MIN を保つ（「いつから見えているか」は鮮度判定の
+    材料なので、窓が滑っても若返らせない）。バケット行自体の
+    first_seen / last_seen は MIN / MAX で保つ。
 
-    ドメイン要約は {domain: [count, first_seen]} の JSON で、件数上限を
-    超えたら件数の少ない方を "_other" に畳む（バケットが際限なく
-    育たないための上限。端末同定を諦めた集約なので、畳んだ分の
-    内訳が消えるのは仕様のうち。一度 "_other" に畳まれたドメインが
-    再出現した場合は新しいエントリとして数え直す近似を含む）。
+    ドメイン要約は {domain: [count, first_seen]} の JSON で、件数が
+    上限を超えたら件数の少ない方を "_other" に畳む（バケットが際限
+    なく育たないための上限。端末同定を諦めた集約なので、畳んだ分の
+    内訳が消えるのは仕様のうち）。"_other" も毎回このウィンドウの
+    落ち分から作り直す — 前回の "_other" に加算していくと、再収集の
+    たびに落ち分のドメインが二重に数えられて膨らむ（R12）。
     """
+    if not domains:
+        return
     row = conn.execute(
         "SELECT domain_summary FROM unresolved_buckets "
         "WHERE network_scope = ? AND ip_address = ?",
         (scope, ip)).fetchone()
-    summary = {}
+    old = {}
     if row:
         try:
-            summary = json.loads(row[0] or "{}")
+            old = json.loads(row[0] or "{}")
         except ValueError:
-            summary = {}
-    ent = summary.get(domain)
-    if ent is None:
-        summary[domain] = [count, first_ts]
-    else:
-        ent[0] = count
-        ent[1] = min(ent[1], first_ts)
+            old = {}
     cap = max(2, CONFIG["unresolved"]["domain_cap"])
-    if len(summary) > cap:
-        other = summary.pop("_other", [0, first_ts])
-        items = sorted(summary.items(), key=lambda kv: -kv[1][0])
-        summary = dict(items[:cap - 1])
-        for _d, (c, f) in items[cap - 1:]:
-            other[0] += c
-            other[1] = min(other[1], f)
-        summary["_other"] = other
+    items = sorted(domains.items(), key=lambda kv: -kv[1][0])
+    summary = {}
+    named = items if len(items) <= cap else items[:cap - 1]
+    for d, (c, f) in named:
+        if d in old:
+            f = min(f, old[d][1])
+        summary[d] = [c, f]
+    rest = items[len(named):]
+    if rest:
+        other_first = min(f for _d, (_c, f) in rest)
+        if "_other" in old:
+            other_first = min(other_first, old["_other"][1])
+        summary["_other"] = [sum(c for _d, (c, _f) in rest), other_first]
     total = sum(v[0] for v in summary.values())
     conn.execute(
         """
@@ -844,7 +861,10 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
         return _identity_at(conn, client, ts)
 
     id_agg = {}
-    bucket_agg = {}   # (scope, ip, domain) -> [count, first_ts, last_ts]
+    # (scope, ip) -> {"domains": {domain: [count, first_ts]},
+    #                 "first": ts, "last": ts}。バケットの要約は
+    # ウィンドウ単位で丸ごと置き換えるため、ドメインを先に全部集める。
+    bucket_agg = {}
     resolved_ips = set()
     for (client, domain), (count, _nx, first_ts, last_ts) in combined["pairs"].items():
         # ペアは [first_ts, last_ts] の集約値で、途中で割ることは
@@ -864,11 +884,14 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
         elif client not in SELF_IPS:
             # MAC が引けない観測は identity として育てず、未解決
             # バケットへ集約する（端末同定は諦め、アドレス単位で見る）。
-            key = (_scope_for_ip(client), client, domain)
-            a = bucket_agg.setdefault(key, [0, first_ts, last_ts])
-            a[0] += count
-            a[1] = min(a[1], first_ts)
-            a[2] = max(a[2], last_ts)
+            bk = bucket_agg.setdefault(
+                (_scope_for_ip(client), client),
+                {"domains": {}, "first": first_ts, "last": last_ts})
+            d = bk["domains"].setdefault(domain, [0, first_ts])
+            d[0] += count
+            d[1] = min(d[1], first_ts)
+            bk["first"] = min(bk["first"], first_ts)
+            bk["last"] = max(bk["last"], last_ts)
         conn.execute(
             """
             INSERT INTO pairs (client, domain, first_seen, last_seen, recent_count)
@@ -888,9 +911,9 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
             """,
             (client, first_ts),
         )
-    for (scope, ip, domain), (count, first_ts, last_ts) in bucket_agg.items():
-        _upsert_unresolved_bucket(conn, scope, ip, domain, count,
-                                  first_ts, last_ts)
+    for (scope, ip), bk in bucket_agg.items():
+        _replace_unresolved_bucket(conn, scope, ip, bk["domains"],
+                                   bk["first"], bk["last"])
     for ip in resolved_ips:
         # MAC が判明したアドレスのバケットは役目を終えたので消す。
         # バケット側の履歴は MAC identity へは移さない（継承の廃止）。

@@ -157,15 +157,20 @@ for off, cnt in ((0, 3), (3 * DAY, 4), (8 * DAY, 5)):
 conn.commit()
 rows = bucket_rows("vlan20", IP_B)
 check("b: 8 days of activity stay one bucket row", len(rows) == 1)
-check("b: query_count accumulated", rows and rows[0][4] == 12)
+# R12: the summary is replaced wholesale by the newest window, so
+# after the day-8 merge only that window's domain and count remain
+# (the pre-R12 accumulation expectation was superseded on purpose).
+check("b: summary follows the latest window (R12 wholesale replace)",
+      rows and rows[0][4] == 5
+      and set(json.loads(rows[0][5])) == {"iot%d.example.com" % (8 * DAY)})
 check("b: first/last seen span the activity",
       rows and rows[0][2] == T0 and rows[0][3] == T0 + 8 * DAY + 100)
 
 # --------------------------------------- (d) same IP, two scopes (pre-c)
-dw._upsert_unresolved_bucket(conn, "vlan20", "192.168.1.50",
-                             "x.example.com", 1, T0, T0)
-dw._upsert_unresolved_bucket(conn, "vlan30", "192.168.1.50",
-                             "x.example.com", 1, T0, T0)
+dw._replace_unresolved_bucket(conn, "vlan20", "192.168.1.50",
+                              {"x.example.com": [1, T0]}, T0, T0)
+dw._replace_unresolved_bucket(conn, "vlan30", "192.168.1.50",
+                              {"x.example.com": [1, T0]}, T0, T0)
 conn.commit()
 check("d: same IP in two scopes is two buckets",
       len(bucket_rows(ip="192.168.1.50")) == 2)
@@ -342,9 +347,9 @@ check("h: unknown IP stays unresolved (no fabricated MAC)",
 saved_cap = dw.CONFIG["unresolved"]["max_per_scope"]
 dw.CONFIG["unresolved"]["max_per_scope"] = 3
 for i in range(5):
-    dw._upsert_unresolved_bucket(conn, "captest", "10.0.0.%d" % (i + 1),
-                                 "d.example.com", 1,
-                                 NOW - i * 3600, NOW - i * 3600)
+    dw._replace_unresolved_bucket(conn, "captest", "10.0.0.%d" % (i + 1),
+                                  {"d.example.com": [1, NOW - i * 3600]},
+                                  NOW - i * 3600, NOW - i * 3600)
 conn.commit()
 dw.prune_state(conn, NOW)
 conn.commit()
@@ -355,9 +360,9 @@ dw.CONFIG["unresolved"]["max_per_scope"] = saved_cap
 
 saved_dc = dw.CONFIG["unresolved"]["domain_cap"]
 dw.CONFIG["unresolved"]["domain_cap"] = 4
-for i in range(6):
-    dw._upsert_unresolved_bucket(conn, "captest", "10.0.9.9",
-                                 "dom%d.example.com" % i, i + 1, NOW, NOW)
+dw._replace_unresolved_bucket(
+    conn, "captest", "10.0.9.9",
+    {"dom%d.example.com" % i: [i + 1, NOW] for i in range(6)}, NOW, NOW)
 conn.commit()
 summ = json.loads(bucket_rows("captest", "10.0.9.9")[0][5])
 check("i: domain summary is bounded with an _other fold",
