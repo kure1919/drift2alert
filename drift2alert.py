@@ -848,6 +848,17 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
     どちらの経路でも、時間帯ごとの帰属は id_hourly に確定記録し、
     読み替え（_id_hourly_series）はそれを正とする。後から対応表が
     育っても、確定済みの帰属は書き換わらない。
+
+    resolver 経路ではさらに集約の境界規則を適用する（R16/R17）:
+    - ペア集約の開始時刻と終了時刻で帰属が異なる場合、その集約は
+      解決境界をまたいでいるため割り切れない。identity 学習にも
+      未解決バケットにも入れない（どちら側にも寄せない）。
+    - id_hourly に確定記録済みの (client, hour) の帰属は不動。
+      再収集で現在の判定が記録と食い違う時間帯は学習対象から
+      外し、その時間帯に触れるペア集約も学習しない。記録と一致
+      する場合だけ、件数を最新窓の値に置き換える。
+    - 時間帯の新規記録は、時間帯の開始・終了で帰属が一致する
+      場合だけ行う（途中で帰属が変わる時間帯は記録しない）。
     """
     # ARP 学習分を先に取り込む（同一性の判定材料を最新にしてから帰属する）
     for ip, mac in (learned or {}).items():
@@ -859,6 +870,33 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
             mac = resolver.resolve(client, ts)
             return "mac:" + mac if mac else client
         return _identity_at(conn, client, ts)
+
+    # R17: id_hourly に確定記録済みの帰属は再収集で書き換えない。
+    # この merge が触れる (client, hour) の記録を先読みする
+    # （行が無ければ None）。判定は merge 開始時点の記録に対して行う。
+    _recorded = {}
+
+    def recorded_identity(client, hour):
+        key = (client, hour)
+        if key not in _recorded:
+            row = conn.execute(
+                "SELECT identity FROM id_hourly "
+                "WHERE client = ? AND hour = ?", (client, hour)).fetchone()
+            _recorded[key] = row[0] if row else None
+        return _recorded[key]
+
+    def touches_fixed_hour(client, first_ts, last_ts, ident):
+        """[first_ts, last_ts] が ident と異なる identity で確定済みの
+        時間帯に触れていれば True。その集約は確定済みデータと競合
+        するので学習に使わない（R17）。"""
+        h = first_ts - first_ts % HOUR
+        last_h = last_ts - last_ts % HOUR
+        while h <= last_h:
+            rec = recorded_identity(client, h)
+            if rec is not None and rec != ident:
+                return True
+            h += HOUR
+        return False
 
     id_agg = {}
     # (scope, ip) -> {"domains": {domain: [count, first_ts]},
@@ -873,15 +911,28 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
         # 時刻より後に取得された対応表は使われないため、未解決時代
         # の集約が後から MAC に寄ることはない。従来経路は first_ts
         # の区間判定のまま。
-        ident = attribute(client, last_ts if resolver is not None
-                          else first_ts)
+        # ただし resolver 経路では境界規則（R16/R17）を先に適用する:
+        # 開始・終了で帰属が異なる集約（解決境界またぎ）と、確定
+        # 済み時間帯に触れて現在の帰属と食い違う集約は、identity
+        # 学習にも未解決バケットにも入れない。
+        learn = True
+        if resolver is not None:
+            ident = attribute(client, last_ts)
+            if attribute(client, first_ts) != ident:
+                learn = False           # R16: 解決境界をまたぐ集約
+            elif touches_fixed_hour(client, first_ts, last_ts, ident):
+                learn = False           # R17: 確定済み帰属と競合
+        else:
+            ident = attribute(client, first_ts)
         if ident.startswith("mac:"):
             resolved_ips.add(client)
-            a = id_agg.setdefault((ident, domain), [0, first_ts, last_ts])
-            a[0] += count
-            a[1] = min(a[1], first_ts)
-            a[2] = max(a[2], last_ts)
-        elif client not in SELF_IPS:
+            if learn:
+                a = id_agg.setdefault((ident, domain),
+                                      [0, first_ts, last_ts])
+                a[0] += count
+                a[1] = min(a[1], first_ts)
+                a[2] = max(a[2], last_ts)
+        elif client not in SELF_IPS and learn:
             # MAC が引けない観測は identity として育てず、未解決
             # バケットへ集約する（端末同定は諦め、アドレス単位で見る）。
             bk = bucket_agg.setdefault(
@@ -948,16 +999,39 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
             (client, hour, count, nx),
         )
         # 時間帯の帰属はここで確定させ、id_hourly に記録する（R08）。
-        # 帰属時刻は時間バケットの開始時刻で統一する。同じ (client,
-        # hour) の再収集では行ごと置き換えるので、後からの学習で
-        # 帰属が変わっても二重計上にはならず、確定済みの他 MAC の
-        # ベースラインが後から動くこともない。
-        ident = attribute(client, hour)
-        conn.execute(
-            "INSERT OR REPLACE INTO id_hourly "
-            "(client, hour, identity, count, nx) VALUES (?, ?, ?, ?, ?)",
-            (client, hour, ident, count, nx),
-        )
+        # 帰属時刻は時間バケットの開始時刻で統一する。
+        if resolver is not None:
+            rec = recorded_identity(client, hour)
+            if rec is not None:
+                # R17: 確定済みの帰属は再収集で書き換えない。現在の
+                # 判定が記録と一致する場合だけ、件数を最新窓の値に
+                # 置き換える（identity は不動）。食い違う時間帯は
+                # 学習対象から外し、記録はそのまま残す。
+                if rec == attribute(client, hour):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO id_hourly "
+                        "(client, hour, identity, count, nx) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (client, hour, rec, count, nx),
+                    )
+                continue
+            ident = attribute(client, hour)
+            if ident != attribute(client, hour + HOUR - 1):
+                # R16: 時間帯の途中で帰属が変わる時間帯は、集約を
+                # 割り切れないので記録しない（どちら側にも寄せない）。
+                continue
+            conn.execute(
+                "INSERT INTO id_hourly "
+                "(client, hour, identity, count, nx) VALUES (?, ?, ?, ?, ?)",
+                (client, hour, ident, count, nx),
+            )
+        else:
+            ident = attribute(client, hour)
+            conn.execute(
+                "INSERT OR REPLACE INTO id_hourly "
+                "(client, hour, identity, count, nx) VALUES (?, ?, ?, ?, ?)",
+                (client, hour, ident, count, nx),
+            )
     # 端末の名前/MAC は取れた分だけ clients に反映する（行がある端末のみ）
     for ip, entry in (combined.get("client_info") or {}).items():
         if entry.get("name"):
