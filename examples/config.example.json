@@ -33,6 +33,23 @@
   "_comment": "Optional Uptime Kuma push heartbeat. After each successful main-lane run, a GET is sent to push_url (the Push monitor URL from Kuma, without query parameters). If pushes stop, Kuma raises the 'monitor is dead' alert. Empty/absent disables. The fast lane never pushes - it must not mask a main-lane death.",
   "push_url": ""
  },
+ "default_scope": "default",
+ "lease_feed": {
+  "_comment": "Optional lease feed: resolve MACs for clients behind a router (other VLANs) from DHCP lease snapshots and a static map, via resolver.py (neighbor -> lease snapshot -> static map). source_path, if set, is a local lease file ingested at each run (fetch it with scp etc. beforehand); snapshots are kept in snapshot_dir and the newest snapshot at-or-before each event is used, so old logs are never re-attributed with today's table. freshness_seconds bounds how old a snapshot may be before DHCP bindings stop resolving.",
+  "enabled": false,
+  "freshness_seconds": 43200,
+  "retention_hours": 48,
+  "snapshot_dir": "~/.local/state/drift2alert/lease_snapshots",
+  "source_path": "",
+  "static_map_path": ""
+ },
+ "network_scopes": [
+  {
+   "_comment": "Administrator-named scopes for unresolved-observation buckets. The scope only keys the (scope, IP) bucket; it never splits a MAC identity.",
+   "cidr": "192.168.20.0/24",
+   "scope": "iot"
+  }
+ ],
  "new_pair_burst_threshold": 30,
  "new_pair_max_client_pairs": 400,
  "new_pair_window_days": 90,
@@ -43,5 +60,12 @@
  "retention_days": 180,
  "ssh_user": "ansible",
  "state_path": "~/.local/state/drift2alert/state.db",
+ "unresolved": {
+  "_comment": "Unresolved buckets: observations whose MAC cannot be resolved are aggregated per (network_scope, IP) instead of becoming identities. Buckets never feed baselines, identity-age gates, or activeban reports; they only produce address-appearance notifications. ttl_days is an inactivity TTL (no tombstone is kept).",
+  "domain_cap": 50,
+  "max_per_scope": 1024,
+  "max_total": 10000,
+  "ttl_days": 7
+ },
  "use_sudo": false
 }
