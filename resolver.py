@@ -255,20 +255,39 @@ class SnapshotStore:
     して、ストア側の状態を一切変えない。
     """
 
-    def __init__(self, directory, freshness_seconds=43200,
+    def __init__(self, directory, freshness_seconds=3600,
                  retention_seconds=48 * 3600):
         self.dir = directory
         self.freshness_seconds = int(freshness_seconds)
         self.retention_seconds = int(retention_seconds)
+        self.last_bad_lines = 0   # 直近の取り込みで弾いた行数（R09）
+        self._index_cache = None  # (fetched_at, snapshot_id) 列のキャッシュ
+        self._load_cache = {}     # snapshot_id -> dict（R10）
 
     # -- 取り込み ------------------------------------------------------
     def ingest_text(self, text, fetched_at):
-        """リーステキストを取り込む。検証 NG なら ValueError（ストア不変）。"""
+        """リーステキストを取り込む。検証 NG なら ValueError（ストア不変）。
+
+        fetched_at は「外部取得が成功した時刻」でなければならない
+        （リースファイルの mtime を使う契約。呼び出し側の実行時刻で
+        代用すると、取得が死んでも鮮度が延び続ける）。同じ fetched_at
+        で同一内容の再取り込みは既存スナップショットを返し、ファイルを
+        増やさない。
+        """
         nonempty = any(ln.strip() for ln in text.splitlines())
         obs, bad = parse_dnsmasq_leases(text, fetched_at, "")
+        self.last_bad_lines = bad
         if nonempty and not obs:
             raise ValueError(
                 "lease snapshot rejected: no valid lines (%d bad)" % bad)
+        bindings = [
+            {"ip": o.ip_address, "mac": o.mac_address,
+             "lease_expires_at": o.lease_expires_at} for o in obs
+        ]
+        last = self.last_good()
+        if last is not None and last.get("fetched_at") == fetched_at \
+                and last.get("bindings") == bindings:
+            return last["snapshot_id"]
         snapshot_id = "dhcp-%d" % fetched_at
         n = 1
         while os.path.exists(self._path(snapshot_id)):
@@ -277,16 +296,15 @@ class SnapshotStore:
         data = {
             "snapshot_id": snapshot_id,
             "fetched_at": fetched_at,
-            "bindings": [
-                {"ip": o.ip_address, "mac": o.mac_address,
-                 "lease_expires_at": o.lease_expires_at} for o in obs
-            ],
+            "bindings": bindings,
         }
         os.makedirs(self.dir, exist_ok=True)
         tmp = os.path.join(self.dir, ".tmp-%d" % os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.replace(tmp, self._path(snapshot_id))
+        self._index_cache = None
+        self._load_cache[snapshot_id] = data
         self._prune(fetched_at)
         return snapshot_id
 
@@ -300,7 +318,13 @@ class SnapshotStore:
         return os.path.join(self.dir, snapshot_id + ".json")
 
     def _index(self):
-        """(fetched_at, snapshot_id) の昇順リスト。ファイル名から読む。"""
+        """(fetched_at, snapshot_id) の昇順リスト。ファイル名から読む。
+
+        実行内ではキャッシュし、IP ごとの解決で毎回ディレクトリ走査と
+        JSON 読み込みが走らないようにする（取り込み・剪定で無効化）。
+        """
+        if self._index_cache is not None:
+            return self._index_cache
         out = []
         try:
             names = os.listdir(self.dir)
@@ -311,14 +335,19 @@ class SnapshotStore:
             if m:
                 out.append((int(m.group(2)), m.group(1)))
         out.sort()
+        self._index_cache = out
         return out
 
     def _load(self, snapshot_id):
+        if snapshot_id in self._load_cache:
+            return self._load_cache[snapshot_id]
         try:
             with open(self._path(snapshot_id), encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except (OSError, ValueError):
             return None
+        self._load_cache[snapshot_id] = data
+        return data
 
     def snapshot_at(self, ts):
         """ts 以前で最新のスナップショット（dict）。無ければ None。"""
@@ -361,12 +390,17 @@ class SnapshotStore:
     def _prune(self, now):
         idx = self._index()
         cutoff = now - self.retention_seconds
+        pruned = False
         for fetched_at, snapshot_id in idx[:-1]:  # 最新は常残す
             if fetched_at < cutoff:
                 try:
                     os.unlink(self._path(snapshot_id))
+                    self._load_cache.pop(snapshot_id, None)
+                    pruned = True
                 except OSError:
                     pass
+        if pruned:
+            self._index_cache = None
 
 
 # ---------------------------------------------------------------- 解決
@@ -392,7 +426,11 @@ class Resolver:
     def _candidates(self, ip, ts):
         out = [o for o in self._observations if o.ip_address == ip]
         if self.store is not None:
-            out += self.store.observations_at(ts, self.scope_for(ip))
+            # observations_at はスナップショット全件を返すので、対象 IP
+            # に一致する観測だけを候補にする（他 IP のリースが混入すると
+            # 無関係な MAC を返したり、偽の競合になったりする）。
+            out += [o for o in self.store.observations_at(
+                ts, self.scope_for(ip)) if o.ip_address == ip]
         mac = self.static_map.get(ip)
         if mac:
             out.append(AddressBindingObservation(

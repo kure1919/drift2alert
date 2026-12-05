@@ -133,8 +133,21 @@ that gap with a staged fallback implemented in `resolver.py`:
 2. DHCP lease snapshots in dnsmasq lease format, kept as timestamped
    files — an event is resolved with the newest snapshot at or before
    the event, so old logs are never re-attributed with today's table,
-   and a corrupt ingest never destroys the last good snapshot;
+   and a corrupt ingest never destroys the last good snapshot. The
+   snapshot's fetch time is the source file's mtime: the collector
+   must replace that file atomically (temp file + rename) and only
+   after a successful fetch, so a dead collector lets the feed go
+   stale (default freshness bound: 1 hour) instead of keeping it
+   artificially fresh;
 3. a static IP→MAC map for hand-configured devices.
+
+Attribution is decided per event by this resolver and recorded at
+merge time (per-hour attribution is stored in `id_hourly`); it is
+never reinterpreted later from whatever table happens to be current,
+so a binding learned afterwards cannot rewrite an already-fixed
+baseline, and time spent unresolved never counts toward a MAC
+identity's age. The fast lane resolves through the same resolver, so
+both lanes always agree on who a device is.
 
 Conflicts between sources are resolved by that priority order and
 logged. What cannot be resolved is never guessed: those observations

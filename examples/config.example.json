@@ -35,9 +35,9 @@
  },
  "default_scope": "default",
  "lease_feed": {
-  "_comment": "Optional lease feed: resolve MACs for clients behind a router (other VLANs) from DHCP lease snapshots and a static map, via resolver.py (neighbor -> lease snapshot -> static map). source_path, if set, is a local lease file ingested at each run (fetch it with scp etc. beforehand); snapshots are kept in snapshot_dir and the newest snapshot at-or-before each event is used, so old logs are never re-attributed with today's table. freshness_seconds bounds how old a snapshot may be before DHCP bindings stop resolving.",
+  "_comment": "Optional lease feed: resolve MACs for clients behind a router (other VLANs) from DHCP lease snapshots and a static map, via resolver.py (neighbor -> lease snapshot -> static map). source_path, if set, is a local lease file ingested at each run (fetch it with scp etc. beforehand); its mtime is taken as the fetch time, so the collector must replace the file atomically (write to a temp name, then rename) and only after a successful fetch — a stalled collector then stops refreshing the feed instead of keeping it alive. Snapshots are kept in snapshot_dir and the newest snapshot at-or-before each event is used, so old logs are never re-attributed with today's table. freshness_seconds bounds how old the last successful fetch may be before DHCP bindings stop resolving (default 3600; raise it if your collector runs less often).",
   "enabled": false,
-  "freshness_seconds": 43200,
+  "freshness_seconds": 3600,
   "retention_hours": 48,
   "snapshot_dir": "~/.local/state/drift2alert/lease_snapshots",
   "source_path": "",

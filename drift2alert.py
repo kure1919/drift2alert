@@ -275,7 +275,11 @@ def _lease_feed_config(lf):
             "snapshot_dir", "~/.local/state/drift2alert/lease_snapshots")),
         "source_path": _path("source_path"),
         # スナップショットがこれより古ければ DHCP 由来の対応は無効。
-        "freshness_seconds": int(lf.get("freshness_seconds", 43200)),
+        # 既定1時間: 取得時刻 = ソースファイルの mtime（外部取得が成功
+        # した時刻）という契約の下では、コレクタ（数分間隔想定）の
+        # 停止を1時間で検出でき、死んだ feed が半日生き続けない。
+        # 取得間隔が長い運用では明示的に引き上げること。
+        "freshness_seconds": int(lf.get("freshness_seconds", 3600)),
         "retention_hours": int(lf.get("retention_hours", 48)),
         "static_map_path": _path("static_map_path"),
     }
@@ -364,6 +368,10 @@ CREATE TABLE IF NOT EXISTS id_clients (
 CREATE TABLE IF NOT EXISTS id_pairs (
   identity TEXT, domain TEXT, first_seen INTEGER, last_seen INTEGER,
   recent_count INTEGER, PRIMARY KEY (identity, domain)
+);
+CREATE TABLE IF NOT EXISTS id_hourly (
+  client TEXT, hour INTEGER, identity TEXT, count INTEGER, nx INTEGER,
+  PRIMARY KEY (client, hour)
 );
 CREATE TABLE IF NOT EXISTS bridge_outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -615,12 +623,18 @@ def _record_ip_mac(conn, ip, mac, now):
         "SELECT mac, last_seen FROM ip_mac WHERE ip = ?", (ip,)
     ).fetchone()
     prev_mac = (prev[0] or "").lower() if prev else ""
+    # first_seen は (IP, MAC) の組が初めて観測された時刻として保つ。
+    # MAC が変わった行で旧 MAC の first_seen を引き継ぐと、新しい
+    # MAC の「初観測」が過去にずれて身元年齢を水増ししてしまう
+    # （IP 再割当時の継承漏れ。R04）。
     conn.execute(
         """
         INSERT INTO ip_mac (ip, mac, first_seen, last_seen) VALUES (?, ?, ?, ?)
         ON CONFLICT (ip) DO UPDATE SET
           mac = excluded.mac,
-          first_seen = MIN(first_seen, excluded.first_seen),
+          first_seen = CASE WHEN ip_mac.mac = excluded.mac
+                            THEN MIN(ip_mac.first_seen, excluded.first_seen)
+                            ELSE excluded.first_seen END,
           last_seen = excluded.last_seen
         """,
         (ip, mac, now, now),
@@ -675,6 +689,25 @@ def _identity_at(conn, ip, ts):
     return ip
 
 
+def _identity_at_strict(conn, ip, ts):
+    """区間に ts が実際に含まれる場合だけ MAC を返す厳格版。
+
+    _identity_at の「隙間は次の持ち主」「最後の持ち主」「現在の
+    ip_mac で補う」という推測を一切しない。lease-feed 有効時に、
+    id_hourly へ確定記録されなかった過去の時間帯を読み替える際の
+    フォールバック用（現在の対応表で過去を塗り替えないため）。
+    """
+    rows = conn.execute(
+        "SELECT mac, valid_from, valid_to FROM ip_mac_history "
+        "WHERE ip = ? ORDER BY valid_from",
+        (ip,),
+    ).fetchall()
+    for mac, vf, vt in rows:
+        if vf <= ts and (vt is None or ts < vt):
+            return "mac:" + mac
+    return ip
+
+
 def _identity_ips(conn, identity):
     """identity が現在使っている（使っていた）IP の一覧。"""
     if identity.startswith("mac:"):
@@ -687,22 +720,22 @@ def _identity_ips(conn, identity):
 
 
 def _identity_known_since(conn, identity):
-    """その MAC が最初に観測された時刻。MAC identity でなければ None。"""
+    """その MAC が最初に観測された時刻。MAC identity でなければ None。
+
+    観測の記録である ip_mac.first_seen だけを見る。
+    ip_mac_history の valid_from は「区間の境界の推定」であって観測
+    時刻ではない: IP の持ち主が替わった時、新しい MAC の区間は旧
+    MAC の最終確認時刻から開くため、それを初観測として使うと新しい
+    MAC の年齢が過去にずれる（R04 の継承漏れ）。ip_mac.first_seen は
+    (IP, MAC) の組ごとに保たれるので、再割当でも水増ししない。
+    """
     if not identity.startswith("mac:"):
         return None
     mac = identity[4:]
-    vals = []
-    row = conn.execute(
-        "SELECT MIN(valid_from) FROM ip_mac_history WHERE mac = ?", (mac,)
-    ).fetchone()
-    if row and row[0] is not None:
-        vals.append(row[0])
     row = conn.execute(
         "SELECT MIN(first_seen) FROM ip_mac WHERE mac = ?", (mac,)
     ).fetchone()
-    if row and row[0] is not None:
-        vals.append(row[0])
-    return min(vals) if vals else None
+    return row[0] if row and row[0] is not None else None
 
 
 _SCOPE_MAP = None
@@ -721,10 +754,18 @@ def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
                               first_ts, last_ts):
     """未解決バケットへ1ペア分を集約する（同一キーは1行を更新し続ける）。
 
+    件数の意味論は pairs / hourly と同じ「直近ウィンドウの集約値」
+    （R05）: ドメインごとの件数は今回の収集ウィンドウの値で置き換え、
+    query_count は要約全体の合計として再計算する。同じログを再収集
+    しても件数は増えず、新しいログが入った時だけウィンドウの定義に
+    従って変化する（加算式だと25時間窓の再収集のたびに膨らむ）。
+    first_seen は保持データの中で最初に観測した時刻として MIN を保つ。
+
     ドメイン要約は {domain: [count, first_seen]} の JSON で、件数上限を
     超えたら件数の少ない方を "_other" に畳む（バケットが際限なく
     育たないための上限。端末同定を諦めた集約なので、畳んだ分の
-    内訳が消えるのは仕様のうち）。
+    内訳が消えるのは仕様のうち。一度 "_other" に畳まれたドメインが
+    再出現した場合は新しいエントリとして数え直す近似を含む）。
     """
     row = conn.execute(
         "SELECT domain_summary FROM unresolved_buckets "
@@ -740,7 +781,7 @@ def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
     if ent is None:
         summary[domain] = [count, first_ts]
     else:
-        ent[0] += count
+        ent[0] = count
         ent[1] = min(ent[1], first_ts)
     cap = max(2, CONFIG["unresolved"]["domain_cap"])
     if len(summary) > cap:
@@ -751,6 +792,7 @@ def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
             other[0] += c
             other[1] = min(other[1], f)
         summary["_other"] = other
+    total = sum(v[0] for v in summary.values())
     conn.execute(
         """
         INSERT INTO unresolved_buckets
@@ -760,31 +802,59 @@ def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
         ON CONFLICT (network_scope, ip_address) DO UPDATE SET
           first_seen = MIN(first_seen, excluded.first_seen),
           last_seen = MAX(last_seen, excluded.last_seen),
-          query_count = query_count + excluded.query_count,
+          query_count = excluded.query_count,
           domain_summary = excluded.domain_summary
         """,
-        (scope, ip, first_ts, last_ts, count, json.dumps(summary)),
+        (scope, ip, first_ts, last_ts, total, json.dumps(summary)),
     )
 
 
-def merge(conn, combined, learned=None, now=0):
+def merge(conn, combined, learned=None, now=0, resolver=None):
     """合算済みの収集結果を state に取り込む。
 
     hourly は「その時間帯の確定値」として置き換える。再収集した時間帯は
     合算済みの値で上書きされるので、二重数えにはならない。
     あわせて同一性（MAC 主キー）軸の id_pairs / id_clients を維持する。
-    帰属は ip_mac_history の区間で決めるので、IP が移っても履歴は
-    MAC 側に残り続ける。MAC が引けない観測は id_pairs / id_clients に
-    入れず、未解決バケット（unresolved_buckets）へ集約する。
+    MAC が引けない観測は id_pairs / id_clients に入れず、未解決
+    バケット（unresolved_buckets）へ集約する。
+
+    帰属の規則（R02/R04/R08 で統一）:
+    - resolver が渡された場合（lease-feed 有効時）は、その判定が正。
+      イベント時刻ごとに resolver を引き、引けた観測だけを MAC
+      identity に帰属させる。旧 ip_mac / ip_mac_history は一切参照
+      しない（期限切れ・鮮度切れの対応が旧 DB から復活しない）。
+      後から判明した MAC であっても、イベント時刻に有効だった
+      情報源でしか引けないため、未解決時代の観測が MAC の学習・
+      身元年齢に算入されることはない。
+    - resolver が無い場合（従来構成）は ip_mac_history の区間で
+      決める従来動作のまま。
+    どちらの経路でも、時間帯ごとの帰属は id_hourly に確定記録し、
+    読み替え（_id_hourly_series）はそれを正とする。後から対応表が
+    育っても、確定済みの帰属は書き換わらない。
     """
     # ARP 学習分を先に取り込む（同一性の判定材料を最新にしてから帰属する）
     for ip, mac in (learned or {}).items():
         _record_ip_mac(conn, ip, mac, now)
+
+    def attribute(client, ts):
+        """(client, ts) の帰属先 identity。MAC で引けなければ client 自身。"""
+        if resolver is not None:
+            mac = resolver.resolve(client, ts)
+            return "mac:" + mac if mac else client
+        return _identity_at(conn, client, ts)
+
     id_agg = {}
     bucket_agg = {}   # (scope, ip, domain) -> [count, first_ts, last_ts]
     resolved_ips = set()
     for (client, domain), (count, _nx, first_ts, last_ts) in combined["pairs"].items():
-        ident = _identity_at(conn, client, first_ts)
+        # ペアは [first_ts, last_ts] の集約値で、途中で割ることは
+        # できない。resolver 経路では最終イベント時刻の対応で代表
+        # させる（bindings や fastlane の解決時刻と揃える）。その
+        # 時刻より後に取得された対応表は使われないため、未解決時代
+        # の集約が後から MAC に寄ることはない。従来経路は first_ts
+        # の区間判定のまま。
+        ident = attribute(client, last_ts if resolver is not None
+                          else first_ts)
         if ident.startswith("mac:"):
             resolved_ips.add(client)
             a = id_agg.setdefault((ident, domain), [0, first_ts, last_ts])
@@ -824,8 +894,11 @@ def merge(conn, combined, learned=None, now=0):
     for ip in resolved_ips:
         # MAC が判明したアドレスのバケットは役目を終えたので消す。
         # バケット側の履歴は MAC identity へは移さない（継承の廃止）。
+        # 別スコープの同番アドレスは別物なので、スコープを絞って消す。
         conn.execute(
-            "DELETE FROM unresolved_buckets WHERE ip_address = ?", (ip,))
+            "DELETE FROM unresolved_buckets "
+            "WHERE network_scope = ? AND ip_address = ?",
+            (_scope_for_ip(ip), ip))
     for (ident, domain), (count, first_ts, last_ts) in id_agg.items():
         conn.execute(
             """
@@ -850,6 +923,17 @@ def merge(conn, combined, learned=None, now=0):
         conn.execute(
             "INSERT OR REPLACE INTO hourly (client, hour, count, nx) VALUES (?, ?, ?, ?)",
             (client, hour, count, nx),
+        )
+        # 時間帯の帰属はここで確定させ、id_hourly に記録する（R08）。
+        # 帰属時刻は時間バケットの開始時刻で統一する。同じ (client,
+        # hour) の再収集では行ごと置き換えるので、後からの学習で
+        # 帰属が変わっても二重計上にはならず、確定済みの他 MAC の
+        # ベースラインが後から動くこともない。
+        ident = attribute(client, hour)
+        conn.execute(
+            "INSERT OR REPLACE INTO id_hourly "
+            "(client, hour, identity, count, nx) VALUES (?, ?, ?, ?, ?)",
+            (client, hour, ident, count, nx),
         )
     # 端末の名前/MAC は取れた分だけ clients に反映する（行がある端末のみ）
     for ip, entry in (combined.get("client_info") or {}).items():
@@ -1134,18 +1218,34 @@ def check_new_clients(conn, now):
 def _id_hourly_series(conn):
     """hourly（IP キー）を同一性軸に読み替えた {identity: {hour: [count, nx]}}。
 
-    帰属は ip_mac_history の区間で決める。保存済みテーブルではなく
-    読み替えで済ませるので、履歴が後から育っても過去分まで一貫する。
+    帰属の正は merge() が確定記録した id_hourly（R08）。id_hourly に
+    行が無い過去分だけ読み替える: lease-feed 有効時は区間の厳格な
+    包含だけを見る（_identity_at_strict。現在の ip_mac で過去を
+    塗り替えない）、無効時は従来の _identity_at。確定済みの帰属は
+    後から対応表が育っても変化しない。
     """
     series = {}
+    fixed = {}
+    try:
+        for client, hour, ident in conn.execute(
+                "SELECT client, hour, identity FROM id_hourly"):
+            fixed[(client, hour)] = ident
+    except Exception:
+        fixed = {}
+    strict = CONFIG["lease_feed"]["enabled"]
     cache = {}
     rows = conn.execute("SELECT client, hour, count, nx FROM hourly").fetchall()
     for client, hour, count, nx in rows:
         key = (client, hour)
-        ident = cache.get(key)
+        ident = fixed.get(key)
         if ident is None:
-            ident = _identity_at(conn, client, hour)
-            cache[key] = ident
+            ident = cache.get(key)
+            if ident is None:
+                if strict:
+                    ident = _identity_at_strict(conn, client, hour)
+                else:
+                    ident = _identity_at(conn, client, hour)
+                cache[key] = ident
         per = series.setdefault(ident, {})
         a = per.setdefault(hour, [0, 0])
         a[0] += count
@@ -1864,15 +1964,21 @@ def flush_talk_spool():
 
 
 # ---------------------------------------------------------------- main
-def _lease_feed_bindings(combined, now):
-    """lease-feed resolver で今回のクライアント IP 群を解決し {ip: mac} を返す。
+def _make_resolver(now):
+    """lease-feed の Resolver を組み立てる（本線・fastlane 共通）。
 
     情報源は neighbor（状態付きで読む）→ DHCP リーススナップショット →
     静的マッピングの順（resolver.py）。スナップショットはイベント時刻
     以前で最新のものを使い、古いログの再処理に現在の対応表を使わない。
     feed の取得・読込の失敗は致命にしない: 取れた分だけで解決し、
-    引けなかった分は未解決バケット側に落ちる（feed の死は検知の死に
-    しない）。競合はジャーナルに残す。
+    引けなかった分は未解決として扱う（feed の死は検知の死にしない）。
+
+    取得時刻の契約（R07）: スナップショットの fetched_at は外部コレクタ
+    が取得に成功した時刻であり、ソースファイルの mtime で表す。
+    コレクタは取得成功時にだけファイルを原子的に置き換えること
+    （tmp へ書いて rename）。drift2alert の実行時刻で代用すると、取得が
+    止まっても残存ファイルを取り込むたびに鮮度が延びてしまうため、
+    mtime が未来を指す場合は now に切り詰めて警告する。
     """
     lf = CONFIG["lease_feed"]
     store = resolver.SnapshotStore(
@@ -1880,9 +1986,19 @@ def _lease_feed_bindings(combined, now):
         retention_seconds=lf["retention_hours"] * HOUR)
     if lf["source_path"]:
         try:
-            sid = store.ingest_file(lf["source_path"], now)
-            print("drift2alert: lease snapshot ingested: %s" % sid,
-                  file=sys.stderr)
+            fetched_at = int(os.path.getmtime(lf["source_path"]))
+            if fetched_at > now:
+                print("drift2alert: lease source mtime is in the future "
+                      "(%d > %d); clamped to now" % (fetched_at, now),
+                      file=sys.stderr)
+                fetched_at = now
+            sid = store.ingest_file(lf["source_path"], fetched_at)
+            print("drift2alert: lease snapshot ingested: %s "
+                  "(fetched_at=%d)" % (sid, fetched_at), file=sys.stderr)
+            if store.last_bad_lines:
+                print("drift2alert: lease source had %d malformed "
+                      "line(s), ignored" % store.last_bad_lines,
+                      file=sys.stderr)
         except Exception as e:
             print("drift2alert: lease snapshot ingest failed "
                   "(last-good kept): %s" % e, file=sys.stderr)
@@ -1901,10 +2017,20 @@ def _lease_feed_bindings(combined, now):
         for ip, mac in _self_table().items():
             observations.append(resolver.AddressBindingObservation(
                 "", ip, mac, "neighbor", now, None, "self"))
-    res = resolver.Resolver(
+    return resolver.Resolver(
         observations=observations, store=store, static_map=static_map,
         scope_map=CONFIG["network_scopes"],
         default_scope=CONFIG["default_scope"])
+
+
+def _lease_feed_resolver(combined, now):
+    """(Resolver, {ip: mac}) を返す。辞書側は各 IP の最終イベント時刻で
+    解決した「現在の対応」で、ip_mac への記録用。帰属そのものは
+    merge() が Resolver をイベント時刻ごとに引いて決める（辞書で
+    帰属すると最終時刻の対応が窓全体に広がり、時間軸が混ざる）。
+    競合はジャーナルに残す。
+    """
+    res = _make_resolver(now)
     ip_ts = {}
     for (client, _d), (_c, _n, _f, last_ts) in combined["pairs"].items():
         if last_ts > ip_ts.get(client, 0):
@@ -1917,7 +2043,12 @@ def _lease_feed_bindings(combined, now):
     for c in res.conflicts:
         print("drift2alert: resolver conflict: %s"
               % json.dumps(c, ensure_ascii=False), file=sys.stderr)
-    return out
+    return res, out
+
+
+def _lease_feed_bindings(combined, now):
+    """互換ラッパ: {ip: mac} だけが要る呼び出し向け。"""
+    return _lease_feed_resolver(combined, now)[1]
 
 
 def _backup_before_leasefeed_migration(state_path):
@@ -1995,6 +2126,20 @@ def prune_state(conn, now):
     conn.execute("DELETE FROM id_pairs WHERE last_seen < ?", (pair_cut,))
     hour_cut = now - CONFIG["hourly_retention_days"] * DAY
     conn.execute("DELETE FROM hourly WHERE hour < ?", (hour_cut,))
+    conn.execute("DELETE FROM id_hourly WHERE hour < ?", (hour_cut,))
+    # 周辺テーブルの保持（R06）: alerts は抑制判定の記録で、参照される
+    # 最長窓は30日。90日を超えた行は判定に一切影響しないので捨てる
+    # （未解決アドレスの擬似 identity の行もここで一緒に落ちる）。
+    conn.execute("DELETE FROM alerts WHERE ts < ?", (now - 90 * DAY,))
+    # clients はラベル用のキャッシュ。pairs / hourly / ip_mac の
+    # どこにも残っていない古い行は、再出現時に作り直せば済む
+    # （identity の年齢は id_clients 側が持っており、ここは消えない）。
+    conn.execute(
+        "DELETE FROM clients WHERE first_seen < ? "
+        "AND client NOT IN (SELECT client FROM pairs) "
+        "AND client NOT IN (SELECT client FROM hourly) "
+        "AND client NOT IN (SELECT ip FROM ip_mac)",
+        (pair_cut,))
     # 未解決バケット: 最終通信からの無通信 TTL で削除する。終了履歴や
     # 墓石は残さない（再出現は同じキーの新規バケットとして始まる）。
     bucket_cut = now - CONFIG["unresolved"]["ttl_days"] * DAY
@@ -2047,12 +2192,15 @@ def run(now, bootstrap=False, dry_run=False):
     DEVICE_NAMES.clear()
     DEVICE_NAMES.update(_load_device_names())
     learned = learn_ip_mac(CONFIG["arp_sweep"]) if CONFIG["arp_learn"] else {}
+    resolver_obj = None
     if CONFIG["lease_feed"]["enabled"]:
-        # lease-feed 有効時は resolver の解決で置き換える。ARP 学習の
+        # lease-feed 有効時は resolver の判定を正とする。ARP 学習の
         # スイープは neighbor テーブルを温める副作用として上で既に
         # 走っているが、状態（STALE 等）を見ない素の表は使わない
-        # （neighbor は resolver 側が状態付きで読み直す）。
-        learned = _lease_feed_bindings(combined, now)
+        # （neighbor は resolver 側が状態付きで読み直す）。帰属は
+        # merge() が resolver をイベント時刻ごとに引いて決め、旧
+        # ip_mac 区間モデルは lease-feed 有効時は一切参照しない。
+        resolver_obj, learned = _lease_feed_resolver(combined, now)
 
     conn = _open_state()
     try:
@@ -2060,9 +2208,9 @@ def run(now, bootstrap=False, dry_run=False):
         if bootstrap:
             # 種まきは常に更地から（再 bootstrap で壊れたベースラインを作り直せる）
             for table in ("pairs", "hourly", "clients", "alerts",
-                          "id_pairs", "id_clients"):
+                          "id_pairs", "id_clients", "id_hourly"):
                 conn.execute("DELETE FROM %s" % table)
-        merge(conn, combined, learned, now)
+        merge(conn, combined, learned, now, resolver=resolver_obj)
 
         if bootstrap:
             n_pairs = conn.execute("SELECT COUNT(*) FROM pairs").fetchone()[0]
