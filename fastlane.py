@@ -127,9 +127,21 @@ def resolve_mac(ip, info, ip_mac):
     return mac
 
 
+def _resolve(ip, info, ip_mac, resolver, ts):
+    """同定は本線と共通の規則で行う（R03）。
+
+    lease-feed 有効時は本線と同じ Resolver をイベント時刻で引く
+    （鮮度・競合・スコープの規則も本線と同一）。無効時は従来通り
+    本線が学習した ip_mac と Pi-hole の端末情報で引く。
+    """
+    if resolver is not None:
+        return resolver.resolve(ip, ts) or ""
+    return resolve_mac(ip, info, ip_mac)
+
+
 # ------------------------------------------------------------------ 検知
 
-def find_canary(pairs, info, ip_mac, suppressed, now):
+def find_canary(pairs, info, ip_mac, suppressed, now, resolver=None):
     """canary 宛のペアを (mac, ip, name, domain, count) で返す。"""
     out = []
     for (ip, domain), (count, _nx, _f, _l) in pairs.items():
@@ -137,7 +149,7 @@ def find_canary(pairs, info, ip_mac, suppressed, now):
             continue
         if domain != CANARY_DOMAIN and not domain.endswith("." + CANARY_DOMAIN):
             continue
-        mac = resolve_mac(ip, info, ip_mac)
+        mac = _resolve(ip, info, ip_mac, resolver, _l)
         if not mac:
             print("fastlane: canary from %s skipped (no MAC)" % ip,
                   file=sys.stderr)
@@ -150,7 +162,7 @@ def find_canary(pairs, info, ip_mac, suppressed, now):
     return out
 
 
-def find_nx_burst(pairs, info, ip_mac, suppressed, now):
+def find_nx_burst(pairs, info, ip_mac, suppressed, now, resolver=None):
     """端末単位で窓内の (合計, NX) を集め、バーストを返す。
 
     戻り値には NX のドメイン内訳（上位と相異数）も含める。件数と率
@@ -159,12 +171,15 @@ def find_nx_burst(pairs, info, ip_mac, suppressed, now):
     """
     per = {}
     nx_domains = {}
+    last_ts = {}
     for (ip, domain), (count, nx, _f, _l) in pairs.items():
         if _is_reverse_domain(domain):
             continue
         a = per.setdefault(ip, [0, 0])
         a[0] += count
         a[1] += nx
+        if _l > last_ts.get(ip, 0):
+            last_ts[ip] = _l
         if nx > 0:
             nx_domains.setdefault(ip, []).append((domain, nx))
     out = []
@@ -173,7 +188,7 @@ def find_nx_burst(pairs, info, ip_mac, suppressed, now):
             continue
         if nx < NX_BURST_MIN or total == 0 or nx / total < NX_BURST_RATIO:
             continue
-        mac = resolve_mac(ip, info, ip_mac)
+        mac = _resolve(ip, info, ip_mac, resolver, last_ts.get(ip, now))
         if not mac:
             print("fastlane: NX burst from %s skipped (no MAC)" % ip,
                   file=sys.stderr)
@@ -229,17 +244,27 @@ def run(now, dry_run=False):
     data = dw.collect_all(now - WINDOW, now)
     pairs, info = data["pairs"], data["client_info"]
     ip_mac = load_ip_mac()
+    resolver = None
+    if dw.CONFIG["lease_feed"]["enabled"]:
+        # lease-feed 有効時は本線と同じ Resolver で同定する（R03）。
+        # 組み立てに失敗したら従来経路に倒す（feed の死は fastlane
+        # の死にしない）。
+        try:
+            resolver = dw._make_resolver(now)
+        except Exception as e:
+            print("fastlane: resolver unavailable (%s); "
+                  "falling back to learned ip_mac" % e, file=sys.stderr)
     suppressed = load_suppression()
     sent = 0
     jobs = []
     if cfg["canary"]:
         for mac, ip, name, domain, count in find_canary(
-                pairs, info, ip_mac, suppressed, now):
+                pairs, info, ip_mac, suppressed, now, resolver=resolver):
             jobs.append(("canary|%s|%s" % (mac, domain),
                          canary_event(mac, ip, name, domain, count)))
     if "NX_SPIKE" in cfg["report_kinds"]:
         for mac, ip, name, total, nx, top_nx, nx_distinct in find_nx_burst(
-                pairs, info, ip_mac, suppressed, now):
+                pairs, info, ip_mac, suppressed, now, resolver=resolver):
             jobs.append(("nx|%s" % mac,
                          nx_event(mac, ip, name, total, nx,
                                   top_nx, nx_distinct)))
