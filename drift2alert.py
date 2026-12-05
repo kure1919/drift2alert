@@ -693,9 +693,12 @@ def _identity_at_strict(conn, ip, ts):
     """区間に ts が実際に含まれる場合だけ MAC を返す厳格版。
 
     _identity_at の「隙間は次の持ち主」「最後の持ち主」「現在の
-    ip_mac で補う」という推測を一切しない。lease-feed 有効時に、
-    id_hourly へ確定記録されなかった過去の時間帯を読み替える際の
-    フォールバック用（現在の対応表で過去を塗り替えないため）。
+    ip_mac で補う」という推測を一切しない厳格な区間引き。
+
+    かつて _id_hourly_series の lease-feed 時フォールバックだったが、
+    R22 で読み出し側の復元は廃止した（id_hourly に記録されなかった
+    時間帯は学習系列に戻さない）。現在は呼び出し元を持たないが、
+    厳格な区間引きそのものは診断用の部品として残す。
     """
     rows = conn.execute(
         "SELECT mac, valid_from, valid_to FROM ip_mac_history "
@@ -1313,14 +1316,37 @@ def check_new_clients(conn, now):
 
 
 def _id_hourly_series(conn):
-    """hourly（IP キー）を同一性軸に読み替えた {identity: {hour: [count, nx]}}。
+    """同一性軸の時間帯系列 {identity: {hour: [count, nx]}}。
 
-    帰属の正は merge() が確定記録した id_hourly（R08）。id_hourly に
-    行が無い過去分だけ読み替える: lease-feed 有効時は区間の厳格な
-    包含だけを見る（_identity_at_strict。現在の ip_mac で過去を
-    塗り替えない）、無効時は従来の _identity_at。確定済みの帰属は
-    後から対応表が育っても変化しない。
+    観測データ（hourly、IP キー）と学習データ（id_hourly、merge() が
+    帰属と件数を確定記録したもの）を混ぜないのが原則。
+
+    lease-feed 有効時: 系列は id_hourly だけで作る。identity だけで
+    なく件数・NX 数も確定記録の値を正とし、hourly は一切参照しない。
+      - 件数まで id_hourly を正とする（R21）。確定済みの時間帯を
+        別 identity の判定で再収集すると hourly は新しい窓の値に
+        置き換わるが、学習系列は記録された件数のまま汚染されない。
+      - id_hourly に行が無い時間帯は、どの identity の系列にも
+        入らない（R22）。R16 で学習対象から外した境界の時間帯を、
+        読み出し側が ip_mac 履歴から復元してはならない。過去分の
+        引き継ぎが必要なら、読み出しではなく明示的な移行で行う。
+      - 対象は MAC identity の行だけ。未解決のまま IP identity で
+        記録された行はアドレス単位の観測であり、MAC 学習の系列
+        には入れない（呼び出し側は全て id_clients / id_pairs の
+        MAC identity で引く）。同一 MAC が複数 IP を使った時間帯は
+        IP ごとの行を合算する。
+    lease-feed 無効時（従来構成）: 従来どおり hourly を、id_hourly の
+    確定帰属があればそれで、無ければ _identity_at で読み替える
+    （従来動作のまま変更しない）。
     """
+    if CONFIG["lease_feed"]["enabled"]:
+        series = {}
+        for identity, hour, count, nx in conn.execute(
+                "SELECT identity, hour, SUM(count), SUM(nx) "
+                "FROM id_hourly WHERE identity LIKE 'mac:%' "
+                "GROUP BY identity, hour"):
+            series.setdefault(identity, {})[hour] = [count, nx]
+        return series
     series = {}
     fixed = {}
     try:
@@ -1329,7 +1355,6 @@ def _id_hourly_series(conn):
             fixed[(client, hour)] = ident
     except Exception:
         fixed = {}
-    strict = CONFIG["lease_feed"]["enabled"]
     cache = {}
     rows = conn.execute("SELECT client, hour, count, nx FROM hourly").fetchall()
     for client, hour, count, nx in rows:
@@ -1338,10 +1363,7 @@ def _id_hourly_series(conn):
         if ident is None:
             ident = cache.get(key)
             if ident is None:
-                if strict:
-                    ident = _identity_at_strict(conn, client, hour)
-                else:
-                    ident = _identity_at(conn, client, hour)
+                ident = _identity_at(conn, client, hour)
                 cache[key] = ident
         per = series.setdefault(ident, {})
         a = per.setdefault(hour, [0, 0])
