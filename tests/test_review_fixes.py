@@ -34,6 +34,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 TMP = tempfile.mkdtemp()
 SNAPDIR = os.path.join(TMP, "snaps")
@@ -59,7 +60,12 @@ with open(cfgpath, "w") as f:
 os.environ["DRIFT2ALERT_CONFIG"] = cfgpath
 os.environ["DRIFT2ALERT_STATE"] = os.path.join(TMP, "state.db")
 
-LL = os.path.expanduser("~/workspace/lanlookout")
+# リポジトリの場所はこのファイルの位置から決める（R20: clone 先の
+# ディレクトリ名に依存しない）。隠しコピー（hidden_files 配下）から
+# 実行した場合は従来の場所へフォールバックする。
+_HERE = Path(__file__).resolve().parents[1]
+LL = str(_HERE) if (_HERE / "drift2alert.py").exists() \
+    else os.path.expanduser("~/workspace/lanlookout")
 
 
 def load(name):
@@ -278,7 +284,12 @@ dw.CONFIG["lease_feed"].update(saved_lf)
 IP_C, MAC_C = "192.168.20.78", "aa:bb:cc:dd:ee:78"
 s_c = R.SnapshotStore(os.path.join(TMP, "r03"), freshness_seconds=3600,
                       retention_seconds=30 * DAY)
-s_c.ingest_text("%d %s %s host -\n" % (T0 + 30 * DAY, MAC_C, IP_C), T0 - 100)
+# R16 以降、集約の開始・終了で帰属が違うペアは学習対象外になる。
+# このフィクスチャは「feed が既に知っている対応」を意図している
+# （リース満了は T0+30日）ため、スナップショットの取得時刻は
+# トラフィック（T0-300..T0-60）より前に置く。旧値 T0-100 は集約の
+# 区間の内側にあり、全ペアが境界またぎになってしまう。
+s_c.ingest_text("%d %s %s host -\n" % (T0 + 30 * DAY, MAC_C, IP_C), T0 - 400)
 res_c = resolver_for(s_c)
 fl = load("fastlane")
 pairs_fl = {(IP_C, "nx%d.example.com" % i): (1, 1, T0 - 300, T0 - 60)

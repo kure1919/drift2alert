@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 TMP = tempfile.mkdtemp()
 SNAPDIR = os.path.join(TMP, "snaps")
@@ -51,7 +52,12 @@ with open(cfgpath, "w") as f:
 os.environ["DRIFT2ALERT_CONFIG"] = cfgpath
 os.environ["DRIFT2ALERT_STATE"] = os.path.join(TMP, "state.db")
 
-LL = os.path.expanduser("~/workspace/lanlookout")
+# リポジトリの場所はこのファイルの位置から決める（R20: clone 先の
+# ディレクトリ名に依存しない）。隠しコピー（hidden_files 配下）から
+# 実行した場合は従来の場所へフォールバックする。
+_HERE = Path(__file__).resolve().parents[1]
+LL = str(_HERE) if (_HERE / "drift2alert.py").exists() \
+    else os.path.expanduser("~/workspace/lanlookout")
 
 
 def load(name):

@@ -139,6 +139,38 @@ def _resolve(ip, info, ip_mac, resolver, ts):
     return resolve_mac(ip, info, ip_mac)
 
 
+class _NullResolver:
+    """lease-feed 有効時に Resolver を組み立てられなかった場合の番兵。
+
+    全クライアントを未解決として扱う。旧 ip_mac 経路へフォール
+    バックすると鮮度管理を迂回し、期限切れの対応で報告しかねない
+    ため、lease-feed 有効時は「引けない」側に倒す（R18）。
+    lease-feed 無効時はそもそも Resolver を使わず、従来経路が
+    通常経路である（_build_resolver が None を返す）。
+    """
+
+    def resolve(self, ip, ts):
+        return None
+
+
+def _build_resolver(now):
+    """fastlane の同定経路を決める（R18）。
+
+    lease-feed 有効で組み立てに成功すれば本線共通の Resolver、
+    失敗すれば _NullResolver（全て未解決として扱い、旧経路には
+    戻さない）、lease-feed 無効なら None（従来経路が通常経路）。
+    """
+    if not dw.CONFIG["lease_feed"]["enabled"]:
+        return None
+    try:
+        return dw._make_resolver(now)
+    except Exception as e:
+        print("fastlane: resolver unavailable (%s); treating all "
+              "clients as unresolved this run (no legacy fallback "
+              "while lease-feed is enabled)" % e, file=sys.stderr)
+        return _NullResolver()
+
+
 # ------------------------------------------------------------------ 検知
 
 def find_canary(pairs, info, ip_mac, suppressed, now, resolver=None):
@@ -244,16 +276,9 @@ def run(now, dry_run=False):
     data = dw.collect_all(now - WINDOW, now)
     pairs, info = data["pairs"], data["client_info"]
     ip_mac = load_ip_mac()
-    resolver = None
-    if dw.CONFIG["lease_feed"]["enabled"]:
-        # lease-feed 有効時は本線と同じ Resolver で同定する（R03）。
-        # 組み立てに失敗したら従来経路に倒す（feed の死は fastlane
-        # の死にしない）。
-        try:
-            resolver = dw._make_resolver(now)
-        except Exception as e:
-            print("fastlane: resolver unavailable (%s); "
-                  "falling back to learned ip_mac" % e, file=sys.stderr)
+    # lease-feed 有効時は本線と同じ Resolver で同定する（R03）。
+    # 組み立て失敗時の扱いは _build_resolver の R18 規則に従う。
+    resolver = _build_resolver(now)
     suppressed = load_suppression()
     sent = 0
     jobs = []
