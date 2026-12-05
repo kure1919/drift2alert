@@ -121,6 +121,31 @@ and ARP), because IPs are reassigned by DHCP. Two honest limits:
   device's MAC. An attacker doing that is an active, targeted
   adversary — outside what this system is designed to handle.
 
+### Resolution across routers (lease feed)
+
+A MAC is only visible inside its own L2 segment, so once the LAN is
+split into VLANs, clients behind the router reach the Pi-hole with an
+IP only. The optional lease feed (`lease_feed` in the config) closes
+that gap with a staged fallback implemented in `resolver.py`:
+
+1. the monitor's own neighbor table (state-filtered: FAILED/INCOMPLETE
+   entries are dropped, STALE is demoted below every other source);
+2. DHCP lease snapshots in dnsmasq lease format, kept as timestamped
+   files — an event is resolved with the newest snapshot at or before
+   the event, so old logs are never re-attributed with today's table,
+   and a corrupt ingest never destroys the last good snapshot;
+3. a static IP→MAC map for hand-configured devices.
+
+Conflicts between sources are resolved by that priority order and
+logged. What cannot be resolved is never guessed: those observations
+are aggregated into bounded *unresolved buckets* keyed by
+`(network_scope, IP)` with an inactivity TTL and capacity caps.
+Buckets carry no baseline, no identity age, and can never trigger an
+activeban report — they only surface as "an address appeared"
+notifications. History is never inherited between an IP and a MAC in
+either direction: a device starts earning its baseline only once it
+is observed under its own MAC.
+
 ## The canary probe
 
 If the activeban bridge is enabled, the whole response chain can be

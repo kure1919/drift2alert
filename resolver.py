@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""resolver.py — drift2alert の IP->MAC 解決（多段フォールバック）。
+
+設計（lease-feed 設計案 v2, 2026-12-05）:
+  フラットなネットワークなら監視ホスト自身の neighbor テーブルで同定し、
+  駄目なら他所から引っ張ってきた対応表（DHCP リースのスナップショット、
+  静的マッピング）で当てる。情報源は正規化した AddressBindingObservation
+  に揃え、優先順位は neighbor → dhcp_lease → static → neighbor(STALE)
+  の決定的な順序で解決する。
+
+  - neighbor は直接接続セグメントの端末に限る。遠隔端末について
+    next hop（ルーター）の MAC を返すことは構造的にない（完全一致で
+    引くため）。FAILED / INCOMPLETE は候補にしない。STALE は新鮮な
+    確認済み情報と同等に扱わず、他のどの情報源よりも後ろに置く。
+  - DHCP リースはスナップショット単位で取り込む。取得・パース・検証が
+    通った時だけ原子的に差し替え、失敗しても最終正常スナップショット
+    は壊さない。解決にはイベント時刻以前で最新のスナップショットを
+    使い（古いログの再処理に現在の対応表を使わない）、スナップショット
+    の鮮度上限を超えたら DHCP 由来の対応は無効として他の情報源に倒す。
+  - 複数の有効な情報源で MAC が食い違う場合は優先順位で決め、競合を
+    Resolver.conflicts に記録する（呼び出し側がジャーナルに残す）。
+  - どの情報源でも引けなければ未解決のまま返す。MAC を捏造しない。
+"""
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from typing import Optional
+
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+# 解決の優先順位（小さいほど優先）。STALE な neighbor は「確認済み」と
+# 同等に扱わないため、静的マッピングよりも後ろに置く。
+PRIORITY = {"neighbor": 0, "dhcp_lease": 1, "static": 2, "neighbor_stale": 3}
+
+_FRESH_STATES = {"REACHABLE", "DELAY", "PROBE", "NOARP", "PERMANENT"}
+_DEAD_STATES = {"FAILED", "INCOMPLETE", "NONE"}
+
+
+@dataclass(frozen=True)
+class AddressBindingObservation:
+    network_scope: str
+    ip_address: str
+    mac_address: str
+    source: str                  # neighbor / dhcp_lease / static / neighbor_stale
+    observed_at: int
+    lease_expires_at: Optional[int]   # リース満了 epoch。無期限・非リースは None
+    snapshot_id: str
+
+
+def _valid_ip(text):
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+class ScopeMap:
+    """IP -> network_scope の対応表（管理者指定の CIDR リスト）。
+
+    scope は CIDR そのものではなく管理者が付けた識別子。異なる
+    アドレス空間に同じ CIDR が存在し得るため、未解決観測のキーは
+    (scope, IP) で持ち、scope の付け方は運用側に委ねる。
+    """
+
+    def __init__(self, entries=None, default="default"):
+        self.nets = []
+        for e in entries or []:
+            if not isinstance(e, dict):
+                continue
+            try:
+                net = ipaddress.ip_network(str(e.get("cidr", "")), strict=False)
+            except ValueError:
+                continue
+            self.nets.append((net, str(e.get("scope") or "default")))
+        self.default = default or "default"
+
+    def scope_for(self, ip):
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return self.default
+        for net, scope in self.nets:
+            if addr.version == net.version and addr in net:
+                return scope
+        return self.default
+
+
+# ---------------------------------------------------------------- パース
+
+def parse_dnsmasq_leases(text, observed_at, snapshot_id, scope=""):
+    """dnsmasq のリースファイルを観測に変換する。戻り値は (観測, 不良行数)。
+
+    行形式: <満了epoch> <MAC> <IP> <ホスト名> <クライアントID>
+    満了 0 は無期限リースとして lease_expires_at=None に正規化する。
+    """
+    obs = []
+    bad = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            bad += 1
+            continue
+        mac = parts[1].lower()
+        ip = parts[2]
+        if not _MAC_RE.match(mac) or not _valid_ip(ip):
+            bad += 1
+            continue
+        try:
+            expiry = int(parts[0])
+        except ValueError:
+            bad += 1
+            continue
+        obs.append(AddressBindingObservation(
+            scope, ip, mac, "dhcp_lease", observed_at,
+            expiry if expiry > 0 else None, snapshot_id))
+    return obs, bad
+
+
+def parse_static_map(text):
+    """静的マッピングを読む。JSON オブジェクト {ip: mac} か「IP MAC」行形式。
+
+    1件も読めない非空テキストは ValueError（設定ミスを黙って空にしない）。
+    """
+    text = text.strip()
+    if not text:
+        return {}
+    out = {}
+    if text.startswith("{"):
+        raw = json.loads(text)
+        if not isinstance(raw, dict):
+            raise ValueError("static map JSON must be an object")
+        items = raw.items()
+    else:
+        items = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.replace(",", " ").split()
+            if len(parts) >= 2:
+                items.append((parts[0], parts[1]))
+    for ip, mac in items:
+        mac = str(mac).lower()
+        if _valid_ip(str(ip)) and _MAC_RE.match(mac):
+            out[str(ip)] = mac
+    if not out:
+        raise ValueError("static map has no valid entries")
+    return out
+
+
+def parse_neigh_json(text, local_prefixes=None):
+    """`ip -j neigh show` の JSON を (fresh, stale) の {ip: mac} に変換する。
+
+    - lladdr が無い・形式が違う行は捨てる（IPv6 は対象外。NDP は別段）。
+    - FAILED / INCOMPLETE は候補にしない。
+    - STALE のみのエントリは stale 側へ。新鮮な状態が1つでもあれば fresh。
+    - local_prefixes が与えられれば、直接接続セグメント内のアドレスだけを
+      残す（他インタフェース越しに学んだエントリの混入を防ぐ）。
+    """
+    fresh, stale = {}, {}
+    try:
+        entries = json.loads(text)
+    except Exception:
+        return fresh, stale
+    nets = []
+    for p in local_prefixes or []:
+        try:
+            nets.append(ipaddress.ip_network(p, strict=False))
+        except ValueError:
+            pass
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        dst = e.get("dst") or ""
+        mac = (e.get("lladdr") or "").lower()
+        if not _MAC_RE.match(mac):
+            continue
+        try:
+            addr = ipaddress.ip_address(dst)
+        except ValueError:
+            continue
+        if addr.version != 4:
+            continue
+        if nets and not any(addr in n for n in nets):
+            continue
+        states = e.get("state") or []
+        if isinstance(states, str):
+            states = [states]
+        states = {str(s).upper() for s in states}
+        if states & _DEAD_STATES:
+            continue
+        if states & _FRESH_STATES:
+            fresh[dst] = mac
+        elif "STALE" in states:
+            stale[dst] = mac
+    return fresh, stale
+
+
+def _local_prefixes():
+    """自ホストのインタフェースが持つ IPv4 プレフィックス一覧。"""
+    prefixes = []
+    try:
+        out = subprocess.run(
+            ["ip", "-j", "addr"], capture_output=True, text=True, timeout=30
+        ).stdout
+        for iface in json.loads(out):
+            for info in iface.get("addr_info", []):
+                if info.get("family") == "inet" and info.get("local"):
+                    prefixes.append("%s/%s" % (info["local"],
+                                               info.get("prefixlen", 32)))
+    except Exception:
+        pass
+    return prefixes
+
+
+def neigh_tables():
+    """実機の neighbor テーブルを (fresh, stale) で返す。失敗時は空。"""
+    try:
+        out = subprocess.run(
+            ["ip", "-j", "neigh", "show"],
+            capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return {}, {}
+    return parse_neigh_json(out, _local_prefixes())
+
+
+def neigh_observations(observed_at, scope=""):
+    """実機の neighbor テーブルを観測の列にする。"""
+    fresh, stale = neigh_tables()
+    obs = [AddressBindingObservation(scope, ip, mac, "neighbor",
+                                     observed_at, None, "neigh")
+           for ip, mac in sorted(fresh.items())]
+    obs += [AddressBindingObservation(scope, ip, mac, "neighbor_stale",
+                                      observed_at, None, "neigh")
+            for ip, mac in sorted(stale.items())]
+    return obs
+
+
+# ---------------------------------------------------------------- スナップショット
+
+class SnapshotStore:
+    """DHCP リーススナップショットのファイルストア。
+
+    1スナップショット=1ファイル（JSON）。取り込みは一時ファイルに書いて
+    os.replace で原子的に差し替えるため、途中で死んでも最終正常
+    スナップショットは壊れない。パース・検証に失敗した取り込みは例外に
+    して、ストア側の状態を一切変えない。
+    """
+
+    def __init__(self, directory, freshness_seconds=43200,
+                 retention_seconds=48 * 3600):
+        self.dir = directory
+        self.freshness_seconds = int(freshness_seconds)
+        self.retention_seconds = int(retention_seconds)
+
+    # -- 取り込み ------------------------------------------------------
+    def ingest_text(self, text, fetched_at):
+        """リーステキストを取り込む。検証 NG なら ValueError（ストア不変）。"""
+        nonempty = any(ln.strip() for ln in text.splitlines())
+        obs, bad = parse_dnsmasq_leases(text, fetched_at, "")
+        if nonempty and not obs:
+            raise ValueError(
+                "lease snapshot rejected: no valid lines (%d bad)" % bad)
+        snapshot_id = "dhcp-%d" % fetched_at
+        n = 1
+        while os.path.exists(self._path(snapshot_id)):
+            n += 1
+            snapshot_id = "dhcp-%d-%d" % (fetched_at, n)
+        data = {
+            "snapshot_id": snapshot_id,
+            "fetched_at": fetched_at,
+            "bindings": [
+                {"ip": o.ip_address, "mac": o.mac_address,
+                 "lease_expires_at": o.lease_expires_at} for o in obs
+            ],
+        }
+        os.makedirs(self.dir, exist_ok=True)
+        tmp = os.path.join(self.dir, ".tmp-%d" % os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, self._path(snapshot_id))
+        self._prune(fetched_at)
+        return snapshot_id
+
+    def ingest_file(self, path, fetched_at):
+        """ファイルから取り込む。読めなければ OSError（ストア不変）。"""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return self.ingest_text(f.read(), fetched_at)
+
+    # -- 参照 ----------------------------------------------------------
+    def _path(self, snapshot_id):
+        return os.path.join(self.dir, snapshot_id + ".json")
+
+    def _index(self):
+        """(fetched_at, snapshot_id) の昇順リスト。ファイル名から読む。"""
+        out = []
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return out
+        for name in names:
+            m = re.match(r"(dhcp-(\d+)(?:-\d+)?)\.json$", name)
+            if m:
+                out.append((int(m.group(2)), m.group(1)))
+        out.sort()
+        return out
+
+    def _load(self, snapshot_id):
+        try:
+            with open(self._path(snapshot_id), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def snapshot_at(self, ts):
+        """ts 以前で最新のスナップショット（dict）。無ければ None。"""
+        cand = None
+        for fetched_at, snapshot_id in self._index():
+            if fetched_at <= ts:
+                cand = snapshot_id
+            else:
+                break
+        return self._load(cand) if cand else None
+
+    def last_good(self):
+        """最終正常スナップショット（鮮度は問わない）。無ければ None。"""
+        idx = self._index()
+        return self._load(idx[-1][1]) if idx else None
+
+    def observations_at(self, ts, scope=""):
+        """ts 時点で有効な DHCP 由来の観測を返す。
+
+        使うのは ts 以前で最新のスナップショット。ただしスナップショット
+        が鮮度上限より古ければ DHCP 情報は無効として空を返す（他の
+        情報源へのフォールバックは Resolver 側の優先順位で行う）。
+        リース自体の満了を過ぎた対応も候補から外す。
+        """
+        snap = self.snapshot_at(ts)
+        if not snap:
+            return []
+        if ts - snap["fetched_at"] > self.freshness_seconds:
+            return []
+        out = []
+        for b in snap.get("bindings", []):
+            exp = b.get("lease_expires_at")
+            if exp is not None and exp <= ts:
+                continue
+            out.append(AddressBindingObservation(
+                scope, b["ip"], b["mac"], "dhcp_lease",
+                snap["fetched_at"], exp, snap["snapshot_id"]))
+        return out
+
+    def _prune(self, now):
+        idx = self._index()
+        cutoff = now - self.retention_seconds
+        for fetched_at, snapshot_id in idx[:-1]:  # 最新は常残す
+            if fetched_at < cutoff:
+                try:
+                    os.unlink(self._path(snapshot_id))
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------- 解決
+
+class Resolver:
+    """観測の列 + スナップショット + 静的マッピングから IP->MAC を解決する。
+
+    同一入力・同一時刻に対して結果は決定的（優先順位で一意に決まる）。
+    競合（有効な候補同士で MAC が食い違う）は self.conflicts に記録する。
+    """
+
+    def __init__(self, observations=(), store=None, static_map=None,
+                 scope_map=None, default_scope="default"):
+        self._observations = list(observations)
+        self.store = store
+        self.static_map = dict(static_map or {})
+        self.scopes = ScopeMap(scope_map, default_scope)
+        self.conflicts = []
+
+    def scope_for(self, ip):
+        return self.scopes.scope_for(ip)
+
+    def _candidates(self, ip, ts):
+        out = [o for o in self._observations if o.ip_address == ip]
+        if self.store is not None:
+            out += self.store.observations_at(ts, self.scope_for(ip))
+        mac = self.static_map.get(ip)
+        if mac:
+            out.append(AddressBindingObservation(
+                self.scope_for(ip), ip, mac, "static", ts, None, "static"))
+        # リース満了を過ぎた候補は、優先順位を付ける前に除外する
+        return [o for o in out
+                if o.lease_expires_at is None or o.lease_expires_at > ts]
+
+    def resolve(self, ip, ts):
+        """(ip, ts) の MAC を返す。引けなければ None（捏造しない）。"""
+        cands = self._candidates(ip, ts)
+        if not cands:
+            return None
+        cands.sort(key=lambda o: PRIORITY.get(o.source, 99))
+        top = cands[0]
+        for o in cands[1:]:
+            if o.mac_address != top.mac_address:
+                self.conflicts.append({
+                    "ip": ip, "ts": ts,
+                    "chosen": {"source": top.source, "mac": top.mac_address},
+                    "rejected": {"source": o.source, "mac": o.mac_address},
+                })
+        return top.mac_address
+
+    def resolve_many(self, ip_ts):
+        """{ip: イベント時刻} を {ip: mac}（解決できた分だけ）に変換する。"""
+        out = {}
+        for ip, ts in ip_ts.items():
+            mac = self.resolve(ip, ts)
+            if mac:
+                out[ip] = mac
+        return out

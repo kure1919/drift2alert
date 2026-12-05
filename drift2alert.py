@@ -49,6 +49,19 @@
                         リストの取得・更新は intel_fetch.py が担う。
        new_pair_burst_threshold
                         NEW_PAIR_BURST とみなす 24h 新規宛先数。既定 30。
+       network_scopes   IP -> network_scope の対応リスト
+                        （[{"cidr": ..., "scope": ...}]）。scope は
+                        未解決バケットのキーにだけ使う管理者指定の識別子。
+       default_scope    network_scopes に無い IP の scope。既定 "default"。
+       lease_feed       ルーター越し端末の MAC 解決（任意・既定は無効）。
+                        enabled / snapshot_dir / source_path（あれば実行時
+                        に取り込むリースファイル）/ freshness_seconds /
+                        retention_hours / static_map_path。
+                        解決は resolver.py が担う（neighbor → リース →
+                        静的マッピングの多段フォールバック）。
+       unresolved       未解決バケットの上限類。ttl_days（無通信 TTL、
+                        既定 7）/ max_per_scope（既定 1024）/
+                        max_total（既定 10000）/ domain_cap（既定 50）。
   2. Nextcloud 共通: ~/.config/drift2alert/nextcloud.json
      nextcloud_url / talk_token / username / app_password のみを持つ。
      他の監視ツールと共有できる
@@ -68,6 +81,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -126,6 +140,20 @@ SELF_IPS = {"127.0.0.1", "::1"}  # リゾルバ自身は検知対象にしない
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 COLLECTOR = os.path.join(SCRIPT_DIR, "pihole_collect.py")
+
+
+def _load_sibling(name):
+    """同ディレクトリのモジュールを読み込む（importlib 経由の読み込みでも
+    sys.path に依存せず sibling を引けるようにするための小物）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(SCRIPT_DIR, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+resolver = _load_sibling("resolver")
 
 def _default_config_path():
     return os.path.expanduser("~/.config/drift2alert/config.json")
@@ -218,6 +246,49 @@ def _load_config():
         # activeban に report する。NEW_PAIR / NEW_CLIENT は発見
         # シグナルなので report 対象にしない（自動バンの契機にしない）。
         "activeban": _activeban_config(cfg.get("activeban") or {}),
+        # IP -> network_scope の対応（管理者指定）。scope は未解決観測の
+        # バケットのキーにだけ使い、MAC identity を分割するものではない。
+        "network_scopes": [
+            {"cidr": str(s.get("cidr", "")), "scope": str(s.get("scope", ""))}
+            for s in cfg.get("network_scopes", []) if isinstance(s, dict)
+        ],
+        "default_scope": str(cfg.get("default_scope", "default")),
+        # lease-feed: DHCP リースのスナップショットと静的マッピングで
+        # ルーター越しの端末の MAC を引く（resolver.py が解決を担う）。
+        # source_path があれば実行のたびにそのファイルを取り込む
+        # （取得は scp 等の外部手段に任せ、ここは読み取りだけ）。
+        "lease_feed": _lease_feed_config(cfg.get("lease_feed") or {}),
+        # 未解決バケット（MAC が引けない観測の集約先）の上限類。
+        "unresolved": _unresolved_config(cfg.get("unresolved") or {}),
+        # Uptime Kuma プッシュ（任意）。push_kuma_heartbeat が参照する。
+        "kuma": cfg.get("kuma") or {},
+    }
+
+
+def _lease_feed_config(lf):
+    def _path(key):
+        v = lf.get(key)
+        return os.path.expanduser(v) if v else ""
+    return {
+        "enabled": bool(lf.get("enabled", False)),
+        "snapshot_dir": os.path.expanduser(lf.get(
+            "snapshot_dir", "~/.local/state/drift2alert/lease_snapshots")),
+        "source_path": _path("source_path"),
+        # スナップショットがこれより古ければ DHCP 由来の対応は無効。
+        "freshness_seconds": int(lf.get("freshness_seconds", 43200)),
+        "retention_hours": int(lf.get("retention_hours", 48)),
+        "static_map_path": _path("static_map_path"),
+    }
+
+
+def _unresolved_config(un):
+    return {
+        # 最終通信からこの期間が過ぎたバケットは削除する（墓石なし）。
+        "ttl_days": int(un.get("ttl_days", 7)),
+        "max_per_scope": int(un.get("max_per_scope", 1024)),
+        "max_total": int(un.get("max_total", 10000)),
+        # バケットに保持するドメイン要約の件数上限。
+        "domain_cap": int(un.get("domain_cap", 50)),
     }
 
 
@@ -298,6 +369,14 @@ CREATE TABLE IF NOT EXISTS bridge_outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   queued_at INTEGER, identity TEXT, kind TEXT, event TEXT,
   attempts INTEGER DEFAULT 0, last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS unresolved_buckets (
+  network_scope TEXT, ip_address TEXT,
+  first_seen INTEGER, last_seen INTEGER,
+  query_count INTEGER DEFAULT 0,
+  domain_summary TEXT DEFAULT '{}',
+  notification_state TEXT DEFAULT '',
+  PRIMARY KEY (network_scope, ip_address)
 );
 """
 
@@ -505,21 +584,29 @@ def learn_ip_mac(sweep=True):
 
 
 # ---------------------------------------------------------------- 同一性 (identity)
-# 端末の同一性は MAC を主キーにする: identity は "mac:<mac>"、MAC が
-# 分からない端末は IP 文字列そのもの。DHCP で IP が移っても同一性は
-# 変わらないので、宛先履歴やベースラインを MAC 軸で追える。
+# 端末の同一性は MAC を主キーにする: identity は "mac:<mac>" のみ。
+# DHCP で IP が移っても同一性は変わらないので、宛先履歴やベースライン
+# を MAC 軸で追える。
 # ip_mac_history が「どの IP を・いつからいつまで・どの MAC が持って
 # いたか」の区間を持つ。区間の境界は検出タイミングではなく「旧 MAC を
 # 最後に確認した時刻」に置く（引っ越しの実時刻はその直後のはずで、
 # 新しい持ち主の最初のクエリは必ず境界より後になるため）。
+#
+# 継承の廃止（lease-feed 設計 v2, 2026-12-05）: かつては IP キーで
+# 溜まった履歴を、MAC が初めて判明した時点で MAC 側へ引き継いでいた
+# （昇格マージ）。しかし「ベースラインを測っていない identity に強い
+# 判定の資格はない」が原則であり、IP 時代の履歴を MAC の身元年齢や
+# ベースラインに算入すると、測っていないものを測ったことになって
+# しまう。よって IP->MAC / MAC->IP の自動継承は両方向とも行わない。
+# MAC が引けない観測は identity として育てず、未解決バケット
+# （unresolved_buckets）にアドレス単位で集約する。
 
 
 def _record_ip_mac(conn, ip, mac, now):
     """ip_mac の更新と ip_mac_history の区間維持をまとめて行う。
 
-    MAC が変わっていたら旧区間を閉じて新区間を開く。端末の同一性が
-    IP キーから MAC キーへ初めて昇格する場合は、IP キーで溜まっていた
-    id_pairs / id_clients を MAC 側へ引き継ぐ（履歴の孤児化防止）。
+    MAC が変わっていたら旧区間を閉じて新区間を開く。履歴の継承は
+    一切しない（id_pairs / id_clients は触らない）。
     """
     mac = (mac or "").lower()
     if not _MAC_RE.match(mac):
@@ -557,39 +644,9 @@ def _record_ip_mac(conn, ip, mac, now):
             "VALUES (?, ?, ?, NULL)",
             (ip, mac, boundary if prev_mac else now),
         )
-    if not prev_mac:
-        # 同一性の昇格: IP キーの履歴を MAC キーへ寄せる
-        new_id = "mac:" + mac
-        for (domain, f, l, c) in conn.execute(
-            "SELECT domain, first_seen, last_seen, recent_count FROM id_pairs "
-            "WHERE identity = ?",
-            (ip,),
-        ).fetchall():
-            conn.execute(
-                """
-                INSERT INTO id_pairs (identity, domain, first_seen, last_seen, recent_count)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (identity, domain) DO UPDATE SET
-                  first_seen = MIN(first_seen, excluded.first_seen),
-                  last_seen = MAX(last_seen, excluded.last_seen),
-                  recent_count = MAX(recent_count, excluded.recent_count)
-                """,
-                (new_id, domain, f, l, c),
-            )
-        conn.execute("DELETE FROM id_pairs WHERE identity = ?", (ip,))
-        row = conn.execute(
-            "SELECT first_seen FROM id_clients WHERE identity = ?", (ip,)
-        ).fetchone()
-        if row:
-            conn.execute(
-                """
-                INSERT INTO id_clients (identity, first_seen) VALUES (?, ?)
-                ON CONFLICT (identity) DO UPDATE SET
-                  first_seen = MIN(first_seen, excluded.first_seen)
-                """,
-                (new_id, row[0]),
-            )
-            conn.execute("DELETE FROM id_clients WHERE identity = ?", (ip,))
+    # ここで id_pairs / id_clients は触らない。IP 時代の観測は未解決
+    # バケット側に残っており、MAC identity はこの MAC として観測された
+    # 分だけで育つ（継承の廃止。設計 v2「identity と学習の独立性」）。
 
 
 def _identity_at(conn, ip, ts):
@@ -648,6 +705,68 @@ def _identity_known_since(conn, identity):
     return min(vals) if vals else None
 
 
+_SCOPE_MAP = None
+
+
+def _scope_for_ip(ip):
+    """IP の network_scope（config の network_scopes で管理者指定）。"""
+    global _SCOPE_MAP
+    if _SCOPE_MAP is None:
+        _SCOPE_MAP = resolver.ScopeMap(
+            CONFIG["network_scopes"], CONFIG["default_scope"])
+    return _SCOPE_MAP.scope_for(ip)
+
+
+def _upsert_unresolved_bucket(conn, scope, ip, domain, count,
+                              first_ts, last_ts):
+    """未解決バケットへ1ペア分を集約する（同一キーは1行を更新し続ける）。
+
+    ドメイン要約は {domain: [count, first_seen]} の JSON で、件数上限を
+    超えたら件数の少ない方を "_other" に畳む（バケットが際限なく
+    育たないための上限。端末同定を諦めた集約なので、畳んだ分の
+    内訳が消えるのは仕様のうち）。
+    """
+    row = conn.execute(
+        "SELECT domain_summary FROM unresolved_buckets "
+        "WHERE network_scope = ? AND ip_address = ?",
+        (scope, ip)).fetchone()
+    summary = {}
+    if row:
+        try:
+            summary = json.loads(row[0] or "{}")
+        except ValueError:
+            summary = {}
+    ent = summary.get(domain)
+    if ent is None:
+        summary[domain] = [count, first_ts]
+    else:
+        ent[0] += count
+        ent[1] = min(ent[1], first_ts)
+    cap = max(2, CONFIG["unresolved"]["domain_cap"])
+    if len(summary) > cap:
+        other = summary.pop("_other", [0, first_ts])
+        items = sorted(summary.items(), key=lambda kv: -kv[1][0])
+        summary = dict(items[:cap - 1])
+        for _d, (c, f) in items[cap - 1:]:
+            other[0] += c
+            other[1] = min(other[1], f)
+        summary["_other"] = other
+    conn.execute(
+        """
+        INSERT INTO unresolved_buckets
+          (network_scope, ip_address, first_seen, last_seen, query_count,
+           domain_summary)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (network_scope, ip_address) DO UPDATE SET
+          first_seen = MIN(first_seen, excluded.first_seen),
+          last_seen = MAX(last_seen, excluded.last_seen),
+          query_count = query_count + excluded.query_count,
+          domain_summary = excluded.domain_summary
+        """,
+        (scope, ip, first_ts, last_ts, count, json.dumps(summary)),
+    )
+
+
 def merge(conn, combined, learned=None, now=0):
     """合算済みの収集結果を state に取り込む。
 
@@ -655,18 +774,31 @@ def merge(conn, combined, learned=None, now=0):
     合算済みの値で上書きされるので、二重数えにはならない。
     あわせて同一性（MAC 主キー）軸の id_pairs / id_clients を維持する。
     帰属は ip_mac_history の区間で決めるので、IP が移っても履歴は
-    MAC 側に残り続ける。
+    MAC 側に残り続ける。MAC が引けない観測は id_pairs / id_clients に
+    入れず、未解決バケット（unresolved_buckets）へ集約する。
     """
     # ARP 学習分を先に取り込む（同一性の判定材料を最新にしてから帰属する）
     for ip, mac in (learned or {}).items():
         _record_ip_mac(conn, ip, mac, now)
     id_agg = {}
+    bucket_agg = {}   # (scope, ip, domain) -> [count, first_ts, last_ts]
+    resolved_ips = set()
     for (client, domain), (count, _nx, first_ts, last_ts) in combined["pairs"].items():
         ident = _identity_at(conn, client, first_ts)
-        a = id_agg.setdefault((ident, domain), [0, first_ts, last_ts])
-        a[0] += count
-        a[1] = min(a[1], first_ts)
-        a[2] = max(a[2], last_ts)
+        if ident.startswith("mac:"):
+            resolved_ips.add(client)
+            a = id_agg.setdefault((ident, domain), [0, first_ts, last_ts])
+            a[0] += count
+            a[1] = min(a[1], first_ts)
+            a[2] = max(a[2], last_ts)
+        elif client not in SELF_IPS:
+            # MAC が引けない観測は identity として育てず、未解決
+            # バケットへ集約する（端末同定は諦め、アドレス単位で見る）。
+            key = (_scope_for_ip(client), client, domain)
+            a = bucket_agg.setdefault(key, [0, first_ts, last_ts])
+            a[0] += count
+            a[1] = min(a[1], first_ts)
+            a[2] = max(a[2], last_ts)
         conn.execute(
             """
             INSERT INTO pairs (client, domain, first_seen, last_seen, recent_count)
@@ -686,6 +818,14 @@ def merge(conn, combined, learned=None, now=0):
             """,
             (client, first_ts),
         )
+    for (scope, ip, domain), (count, first_ts, last_ts) in bucket_agg.items():
+        _upsert_unresolved_bucket(conn, scope, ip, domain, count,
+                                  first_ts, last_ts)
+    for ip in resolved_ips:
+        # MAC が判明したアドレスのバケットは役目を終えたので消す。
+        # バケット側の履歴は MAC identity へは移さない（継承の廃止）。
+        conn.execute(
+            "DELETE FROM unresolved_buckets WHERE ip_address = ?", (ip,))
     for (ident, domain), (count, first_ts, last_ts) in id_agg.items():
         conn.execute(
             """
@@ -924,6 +1064,54 @@ def known_released_identities(conn, now):
         if since is not None and since <= now - HOUR:
             out.add(ident)
     return out
+
+
+def check_unresolved_buckets(conn, now):
+    """未解決バケットの発見系通知（通知のみ。橋渡し対象にはしない）。
+
+    MAC が引けないアドレスについては「新しい物理端末が出た」とは
+    断定せず、「未解決アドレスの出現」「その新規宛先」として出す。
+    バケットの年齢は身元年齢として一切使わない（7日 gate 等の判定は
+    id_clients を見る既存チェック側の仕事で、バケットはそこに現れない）。
+    """
+    findings = []
+    rows = conn.execute(
+        "SELECT network_scope, ip_address, first_seen, query_count, "
+        "domain_summary FROM unresolved_buckets "
+        "ORDER BY network_scope, ip_address").fetchall()
+    for scope, ip, fs, qc, summ in rows:
+        pseudo = "unresolved:%s:%s" % (scope, ip)
+        try:
+            summary = json.loads(summ or "{}")
+        except ValueError:
+            summary = {}
+        named = [(d, v[0], v[1]) for d, v in summary.items() if d != "_other"]
+        if fs >= now - DAY:
+            if already_alerted(conn, pseudo, "UNRESOLVED_NEW", pseudo,
+                               now, days=30):
+                continue
+            top = sorted(named, key=lambda t: -t[1])[:3]
+            text = "、".join("%s (%d回)" % (_defang(d), c) for d, c, _f in top)
+            findings.append(
+                (pseudo, "UNRESOLVED_NEW", [pseudo],
+                 "■ 未解決アドレスの出現 %s %s（端末未同定・MAC不明）: "
+                 "直近の宛先 %s" % (scope, ip, text or "-")))
+            continue  # 出現したてのバケットは新規宛先を二重に言わない
+        fresh = [(d, c) for d, c, f in named
+                 if f >= now - DAY
+                 and not already_alerted(conn, pseudo, "UNRESOLVED_PAIR",
+                                         d, now)]
+        if not fresh:
+            continue
+        shown = fresh[:NEW_PAIR_MAX_PER_CLIENT]
+        text = "、".join("%s (%d回)" % (_defang(d), c) for d, c in shown)
+        if len(fresh) > len(shown):
+            text += " ほか%d件" % (len(fresh) - len(shown))
+        findings.append(
+            (pseudo, "UNRESOLVED_PAIR", [d for d, _c in fresh],
+             "■ 未解決アドレスの新規宛先 %s %s（端末未同定・MAC不明）: %s"
+             % (scope, ip, text)))
+    return findings
 
 
 def check_new_clients(conn, now):
@@ -1521,6 +1709,10 @@ def queue_bridge_events(conn, findings, now):
         return 0
     queued = 0
     for identity, kind, _akeys, _text in findings:
+        if identity.startswith("unresolved:"):
+            # 未解決バケットは執行の契機にしない（MAC 不明のまま
+            # 報告しない。report_kinds の設定ミスに対する二重の防壁）。
+            continue
         if kind not in cfg["report_kinds"]:
             continue
         event = build_activeban_event(conn, identity, kind, now)
@@ -1672,9 +1864,94 @@ def flush_talk_spool():
 
 
 # ---------------------------------------------------------------- main
+def _lease_feed_bindings(combined, now):
+    """lease-feed resolver で今回のクライアント IP 群を解決し {ip: mac} を返す。
+
+    情報源は neighbor（状態付きで読む）→ DHCP リーススナップショット →
+    静的マッピングの順（resolver.py）。スナップショットはイベント時刻
+    以前で最新のものを使い、古いログの再処理に現在の対応表を使わない。
+    feed の取得・読込の失敗は致命にしない: 取れた分だけで解決し、
+    引けなかった分は未解決バケット側に落ちる（feed の死は検知の死に
+    しない）。競合はジャーナルに残す。
+    """
+    lf = CONFIG["lease_feed"]
+    store = resolver.SnapshotStore(
+        lf["snapshot_dir"], freshness_seconds=lf["freshness_seconds"],
+        retention_seconds=lf["retention_hours"] * HOUR)
+    if lf["source_path"]:
+        try:
+            sid = store.ingest_file(lf["source_path"], now)
+            print("drift2alert: lease snapshot ingested: %s" % sid,
+                  file=sys.stderr)
+        except Exception as e:
+            print("drift2alert: lease snapshot ingest failed "
+                  "(last-good kept): %s" % e, file=sys.stderr)
+    static_map = {}
+    if lf["static_map_path"]:
+        try:
+            with open(lf["static_map_path"], encoding="utf-8") as f:
+                static_map = resolver.parse_static_map(f.read())
+        except Exception as e:
+            print("drift2alert: static map unreadable, ignored: %s" % e,
+                  file=sys.stderr)
+    observations = []
+    if CONFIG["arp_learn"]:
+        observations = resolver.neigh_observations(now)
+        # 自ホストは neighbor テーブルに載らないので自情報で補う
+        for ip, mac in _self_table().items():
+            observations.append(resolver.AddressBindingObservation(
+                "", ip, mac, "neighbor", now, None, "self"))
+    res = resolver.Resolver(
+        observations=observations, store=store, static_map=static_map,
+        scope_map=CONFIG["network_scopes"],
+        default_scope=CONFIG["default_scope"])
+    ip_ts = {}
+    for (client, _d), (_c, _n, _f, last_ts) in combined["pairs"].items():
+        if last_ts > ip_ts.get(client, 0):
+            ip_ts[client] = last_ts
+    for (client, hour) in combined["hourly"]:
+        ts = hour + HOUR - 1
+        if ts > ip_ts.get(client, 0):
+            ip_ts[client] = ts
+    out = res.resolve_many(ip_ts)
+    for c in res.conflicts:
+        print("drift2alert: resolver conflict: %s"
+              % json.dumps(c, ensure_ascii=False), file=sys.stderr)
+    return out
+
+
+def _backup_before_leasefeed_migration(state_path):
+    """lease-feed 移行（unresolved_buckets 追加）の前に既存 DB を複写する。
+
+    移行はテーブル追加のみで既存の MAC identity は消さないが、過去の
+    ip->mac 昇格マージ済み履歴を含む DB を触る以上、移行前の姿を
+    証拠として残す。既に移行済み（テーブルがある）なら何もしない。
+    """
+    if not os.path.exists(state_path):
+        return
+    try:
+        probe = sqlite3.connect("file:%s?mode=ro" % state_path, uri=True)
+        try:
+            tables = {r[0] for r in probe.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            probe.close()
+    except sqlite3.Error:
+        return
+    if "unresolved_buckets" in tables or "id_clients" not in tables:
+        return
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    dst = "%s.bak-leasefeed-%s" % (state_path, stamp)
+    if not os.path.exists(dst):
+        shutil.copy2(state_path, dst)
+        print("drift2alert: state DB backed up before lease-feed "
+              "migration: %s" % dst, file=sys.stderr)
+
+
 def _open_state():
     """state DB を開き、スキーマと clients の列移行まで済ませて返す。"""
     state_path = CONFIG["state_path"]
+    _backup_before_leasefeed_migration(state_path)
     state_dir = os.path.dirname(state_path)
     if state_dir:
         os.makedirs(state_dir, exist_ok=True)
@@ -1718,6 +1995,37 @@ def prune_state(conn, now):
     conn.execute("DELETE FROM id_pairs WHERE last_seen < ?", (pair_cut,))
     hour_cut = now - CONFIG["hourly_retention_days"] * DAY
     conn.execute("DELETE FROM hourly WHERE hour < ?", (hour_cut,))
+    # 未解決バケット: 最終通信からの無通信 TTL で削除する。終了履歴や
+    # 墓石は残さない（再出現は同じキーの新規バケットとして始まる）。
+    bucket_cut = now - CONFIG["unresolved"]["ttl_days"] * DAY
+    conn.execute(
+        "DELETE FROM unresolved_buckets WHERE last_seen < ?", (bucket_cut,))
+    _enforce_bucket_caps(conn)
+
+
+def _enforce_bucket_caps(conn):
+    """未解決バケットの容量上限（スコープごと・全体）を効かせる。
+
+    超過分は last_seen の古い方から消す。バケットは「アドレス単位の
+    有限な集約」であり、上限で古いものが落ちるのは仕様のうち。
+    """
+    per = CONFIG["unresolved"]["max_per_scope"]
+    total = CONFIG["unresolved"]["max_total"]
+    scopes = [r[0] for r in conn.execute(
+        "SELECT network_scope FROM unresolved_buckets "
+        "GROUP BY network_scope HAVING COUNT(*) > ?", (per,)).fetchall()]
+    for scope in scopes:
+        conn.execute(
+            "DELETE FROM unresolved_buckets WHERE network_scope = ? "
+            "AND rowid NOT IN (SELECT rowid FROM unresolved_buckets "
+            "WHERE network_scope = ? ORDER BY last_seen DESC LIMIT ?)",
+            (scope, scope, per))
+    n = conn.execute("SELECT COUNT(*) FROM unresolved_buckets").fetchone()[0]
+    if n > total:
+        conn.execute(
+            "DELETE FROM unresolved_buckets WHERE rowid NOT IN "
+            "(SELECT rowid FROM unresolved_buckets "
+            "ORDER BY last_seen DESC LIMIT ?)", (total,))
 
 
 def run(now, bootstrap=False, dry_run=False):
@@ -1739,6 +2047,12 @@ def run(now, bootstrap=False, dry_run=False):
     DEVICE_NAMES.clear()
     DEVICE_NAMES.update(_load_device_names())
     learned = learn_ip_mac(CONFIG["arp_sweep"]) if CONFIG["arp_learn"] else {}
+    if CONFIG["lease_feed"]["enabled"]:
+        # lease-feed 有効時は resolver の解決で置き換える。ARP 学習の
+        # スイープは neighbor テーブルを温める副作用として上で既に
+        # 走っているが、状態（STALE 等）を見ない素の表は使わない
+        # （neighbor は resolver 側が状態付きで読み直す）。
+        learned = _lease_feed_bindings(combined, now)
 
     conn = _open_state()
     try:
@@ -1762,6 +2076,7 @@ def run(now, bootstrap=False, dry_run=False):
 
         findings = []
         findings += check_new_clients(conn, now)
+        findings += check_unresolved_buckets(conn, now)
         new_ids = {f[0] for f in findings if f[1] == "NEW_CLIENT"}
         findings += check_new_pairs(
             conn, now, skip_identities=new_ids | known_released_identities(conn, now)
