@@ -129,7 +129,11 @@ IP only. The optional lease feed (`lease_feed` in the config) closes
 that gap with a staged fallback implemented in `resolver.py`:
 
 1. the monitor's own neighbor table (state-filtered: FAILED/INCOMPLETE
-   entries are dropped, STALE is demoted below every other source);
+   entries are dropped, STALE is demoted below every other source).
+   The neighbor table is a *current* table, so it only speaks for
+   events inside the current collection window (25 h); older events
+   are decided by the timestamped sources below, never by today's
+   neighbor state;
 2. DHCP lease snapshots in dnsmasq lease format, kept as timestamped
    files — an event is resolved with the newest snapshot at or before
    the event, so old logs are never re-attributed with today's table,
@@ -148,6 +152,18 @@ so a binding learned afterwards cannot rewrite an already-fixed
 baseline, and time spent unresolved never counts toward a MAC
 identity's age. The fast lane resolves through the same resolver, so
 both lanes always agree on who a device is.
+
+Operational alignment: the collector must fetch at least as often
+as the fastest lane ingests (every 5 min in the reference deployment,
+where the fast lane runs every 5 min and the main lane every 30 min).
+Each run ingests one snapshot stamped with the source file's mtime
+and keeps snapshots for 48 h by default, which covers the ~25 h log
+re-collection window — an event near the start of that window still
+finds the snapshot that was current when it happened. Bindings that
+live shorter than the collector interval can be missed between
+fetches; that polling race is accepted by design. If finer history
+is ever needed, the collector can write snapshots directly through
+the `SnapshotStore` API instead of handing over a lease file.
 
 Conflicts between sources are resolved by that priority order and
 logged. What cannot be resolved is never guessed: those observations

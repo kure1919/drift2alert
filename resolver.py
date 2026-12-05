@@ -12,6 +12,9 @@
     next hop（ルーター）の MAC を返すことは構造的にない（完全一致で
     引くため）。FAILED / INCOMPLETE は候補にしない。STALE は新鮮な
     確認済み情報と同等に扱わず、他のどの情報源よりも後ろに置く。
+    また neighbor は現在のテーブルなので、観測時刻から収集ウィンドウ
+    （25時間）を超えて古いイベントには適用しない。過去の出来事は
+    その時刻のスナップショットで決める。
   - DHCP リースはスナップショット単位で取り込む。取得・パース・検証が
     通った時だけ原子的に差し替え、失敗しても最終正常スナップショット
     は壊さない。解決にはイベント時刻以前で最新のスナップショットを
@@ -35,6 +38,24 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # 解決の優先順位（小さいほど優先）。STALE な neighbor は「確認済み」と
 # 同等に扱わないため、静的マッピングよりも後ろに置く。
 PRIORITY = {"neighbor": 0, "dhcp_lease": 1, "static": 2, "neighbor_stale": 3}
+
+# neighbor は「今」のテーブルであり、観測時刻よりずっと古い出来事を
+# 語る資格はない。収集ウィンドウ（24時間）+ 余裕を超えて古いイベント
+# は、時刻つきの情報源（スナップショット・静的マッピング）だけで
+# 決める。現在の neighbor で過去の確定済み帰属を塗り替えないための
+# 下限（R13）。ウィンドウ内のイベントには従来通り neighbor が効く
+# （ベストエフォートの同定は維持する）。
+NEIGHBOR_WINDOW_SECONDS = 25 * 3600
+
+# 端末の MAC ではあり得ない値（fastlane の従来検証 _NULL_MACS と
+# 揃える）。解決の境界で一括して弾き、どの経路から来た候補でも
+# 不正な MAC を返さない（R14）。
+_INVALID_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+
+
+def _valid_mac(mac):
+    return bool(mac) and bool(_MAC_RE.match(mac)) \
+        and mac not in _INVALID_MACS
 
 _FRESH_STATES = {"REACHABLE", "DELAY", "PROBE", "NOARP", "PERMANENT"}
 _DEAD_STATES = {"FAILED", "INCOMPLETE", "NONE"}
@@ -413,18 +434,30 @@ class Resolver:
     """
 
     def __init__(self, observations=(), store=None, static_map=None,
-                 scope_map=None, default_scope="default"):
+                 scope_map=None, default_scope="default",
+                 neighbor_window_seconds=NEIGHBOR_WINDOW_SECONDS):
         self._observations = list(observations)
         self.store = store
         self.static_map = dict(static_map or {})
         self.scopes = ScopeMap(scope_map, default_scope)
+        self.neighbor_window_seconds = neighbor_window_seconds
         self.conflicts = []
 
     def scope_for(self, ip):
         return self.scopes.scope_for(ip)
 
     def _candidates(self, ip, ts):
-        out = [o for o in self._observations if o.ip_address == ip]
+        out = []
+        for o in self._observations:
+            if o.ip_address != ip:
+                continue
+            # neighbor は現在のテーブル: 観測時刻から収集ウィンドウを
+            # 超えて古いイベントには使わない（R13）。過去の出来事は
+            # その時刻のスナップショットが決める。
+            if o.source in ("neighbor", "neighbor_stale") \
+                    and o.observed_at - ts > self.neighbor_window_seconds:
+                continue
+            out.append(o)
         if self.store is not None:
             # observations_at はスナップショット全件を返すので、対象 IP
             # に一致する観測だけを候補にする（他 IP のリースが混入すると
@@ -435,9 +468,11 @@ class Resolver:
         if mac:
             out.append(AddressBindingObservation(
                 self.scope_for(ip), ip, mac, "static", ts, None, "static"))
-        # リース満了を過ぎた候補は、優先順位を付ける前に除外する
+        # 形式不正・全ゼロ・ブロードキャストの候補と、リース満了を
+        # 過ぎた候補は、優先順位を付ける前に除外する（R14）
         return [o for o in out
-                if o.lease_expires_at is None or o.lease_expires_at > ts]
+                if _valid_mac(o.mac_address)
+                and (o.lease_expires_at is None or o.lease_expires_at > ts)]
 
     def resolve(self, ip, ts):
         """(ip, ts) の MAC を返す。引けなければ None（捏造しない）。"""
