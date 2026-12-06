@@ -167,8 +167,8 @@ def client_info(db):
                          else "0")
             rows = db.execute(
                 "SELECT na.ip, na.name, n.hwaddr, %s FROM network_addresses na "
-                "JOIN network n ON n.id = na.network_id ORDER BY %s"
-                % (seen_expr, seen_expr)
+                "JOIN network n ON n.id = na.network_id ORDER BY 4"
+                % seen_expr
             ).fetchall()
             for ip, name, mac, last_seen in rows:
                 entry = info.setdefault(

@@ -319,6 +319,11 @@ def ftl_observations(client_info, now, scope="",
             nets.append(ipaddress.ip_network(str(cidr), strict=False))
         except ValueError:
             continue
+    if direct_networks and not nets:
+        # 設定はあるが全て不正: 閾値フォールバックへ黙って弱体化させず、
+        # FTL 情報源そのものを無効化する（R36）。設定ミスで防御条件が
+        # 緩む方向に倒れるのが最悪の形。
+        return []
     excluded = {str(m).lower() for m in next_hop_macs or []}
     bindings = []
     per_mac = {}
@@ -346,6 +351,11 @@ def ftl_observations(client_info, now, scope="",
     obs = []
     for ip, mac, observed_at in bindings:
         if not nets and per_mac[mac] > FTL_NEXT_HOP_THRESHOLD:
+            continue
+        if observed_at > now + 300:
+            # 大幅に未来の lastSeen は採用しない（R37）。現在時刻への
+            # 切り詰めは、未来時刻に追いつくまで収集のたびに鮮度を
+            # 延長し続ける。数分の時刻ずれだけ吸収する。
             continue
         if observed_at > now:
             observed_at = now

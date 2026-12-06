@@ -97,6 +97,23 @@ check("R31: unknown last_seen is never used for identification",
       res.resolve(ULA, T0) is None
       and res.resolve("fd3c:5b49:b4ca::18a", T0) is None)
 
+res = resolver.Resolver(observations=resolver.ftl_observations(
+    info_one, T0, direct_networks=["192.168.50.0/99"]))
+check("R36: all-invalid direct_networks disables the FTL source "
+      "instead of weakening to the count fallback",
+      res.resolve("192.168.21.145", T0) is None)
+
+info_future = {ULA: {"mac": MAC, "last_seen": T0 + 10 * 86400}}
+res = resolver.Resolver(
+    observations=resolver.ftl_observations(info_future, T0))
+check("R37: far-future last_seen is not adopted",
+      res.resolve(ULA, T0) is None)
+info_skew = {ULA: {"mac": MAC, "last_seen": T0 + 120}}
+res = resolver.Resolver(
+    observations=resolver.ftl_observations(info_skew, T0))
+check("R37: small clock skew is still absorbed",
+      res.resolve(ULA, T0) == MAC)
+
 info_stale = {ULA: {"mac": MAC, "last_seen": T0 - 30 * 3600}}
 res = resolver.Resolver(
     observations=resolver.ftl_observations(info_stale, T0))

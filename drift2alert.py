@@ -2130,6 +2130,14 @@ def flush_talk_spool():
 
 
 # ---------------------------------------------------------------- main
+def _valid_cidr(ipa, cidr):
+    try:
+        ipa.ip_network(str(cidr), strict=False)
+        return True
+    except ValueError:
+        return False
+
+
 def _make_resolver(now, client_info=None):
     """lease-feed の Resolver を組み立てる（本線・fastlane 共通）。
 
@@ -2192,6 +2200,14 @@ def _make_resolver(now, client_info=None):
                   "configured; FTL client bindings are guarded only by "
                   "the next-hop count fallback (set the Pi-hole segment "
                   "CIDRs before VLAN segmentation)", file=sys.stderr)
+        else:
+            import ipaddress as _ipa
+            bad = [c for c in lf["ftl_direct_networks"]
+                   if not _valid_cidr(_ipa, c)]
+            if bad:
+                print("drift2alert: invalid ftl_direct_networks entries "
+                      "%s; if none are valid the FTL source is disabled "
+                      "rather than weakened" % bad, file=sys.stderr)
         observations += resolver.ftl_observations(
             client_info, now,
             direct_networks=lf["ftl_direct_networks"],
