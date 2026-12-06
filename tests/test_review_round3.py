@@ -278,7 +278,7 @@ check("R18: setup - the legacy path alone would report this device",
 orig_make = fl.dw._make_resolver
 
 
-def boom(now):
+def boom(now, **kw):
     raise RuntimeError("feed store broken")
 
 
@@ -292,7 +292,7 @@ try:
     check("R18: legacy knowledge in ip_mac/info does not leak through",
           fl.find_nx_burst(pairs18, info18, ip_mac18, {}, T0,
                            resolver=r18) == [])
-    fl.dw._make_resolver = lambda now: "sentinel"
+    fl.dw._make_resolver = lambda now, **kw: "sentinel"
     check("R18: a healthy build returns the real resolver",
           fl._build_resolver(T0) == "sentinel")
     fl.dw.CONFIG["lease_feed"]["enabled"] = False

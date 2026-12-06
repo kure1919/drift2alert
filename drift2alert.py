@@ -406,11 +406,14 @@ def collect_all(start, end):
             # ジャーナルに残す。「静か」と「測れていない」を区別するため。
             print("collector warning (%s): %s" % (node, w), file=sys.stderr)
         for ip, entry in (data.get("client_info") or {}).items():
-            cur = info.setdefault(ip, {"name": "", "mac": ""})
+            cur = info.setdefault(ip, {"name": "", "mac": "", "last_seen": 0})
             if entry.get("name"):
                 cur["name"] = entry["name"]
             if entry.get("mac"):
                 cur["mac"] = entry["mac"]
+            if entry.get("last_seen"):
+                cur["last_seen"] = max(cur.get("last_seen") or 0,
+                                        int(entry["last_seen"]))
         for client, domain, count, nx, first_ts, last_ts in data["pairs"]:
             cur = pairs.get((client, domain))
             if cur is None:
@@ -2113,8 +2116,11 @@ def flush_talk_spool():
 
 
 # ---------------------------------------------------------------- main
-def _make_resolver(now):
+def _make_resolver(now, client_info=None):
     """lease-feed の Resolver を組み立てる（本線・fastlane 共通）。
+
+    client_info（FTL 由来 {ip: {name, mac, last_seen}}）が渡されれば
+    ftl_client 観測として取り込む。ULA の同定はこれが唯一の源になる。
 
     情報源は neighbor（状態付きで読む）→ DHCP リーススナップショット →
     静的マッピングの順（resolver.py）。スナップショットはイベント時刻
@@ -2166,6 +2172,8 @@ def _make_resolver(now):
         for ip, mac in _self_table().items():
             observations.append(resolver.AddressBindingObservation(
                 "", ip, mac, "neighbor", now, None, "self"))
+    if client_info:
+        observations += resolver.ftl_observations(client_info, now)
     return resolver.Resolver(
         observations=observations, store=store, static_map=static_map,
         scope_map=CONFIG["network_scopes"],
@@ -2179,7 +2187,7 @@ def _lease_feed_resolver(combined, now):
     帰属すると最終時刻の対応が窓全体に広がり、時間軸が混ざる）。
     競合はジャーナルに残す。
     """
-    res = _make_resolver(now)
+    res = _make_resolver(now, client_info=combined.get("client_info"))
     ip_ts = {}
     for (client, _d), (_c, _n, _f, last_ts) in combined["pairs"].items():
         if last_ts > ip_ts.get(client, 0):

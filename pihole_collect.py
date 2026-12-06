@@ -160,12 +160,19 @@ def client_info(db):
     tables = table_names(db)
     if "network_addresses" in tables and "network" in tables:
         try:
+            # lastSeen は Resolver の ftl_client 観測の鮮度判定に使う。
+            # カラムが無いスキーマでは 0（不明）として扱う。
+            seen_expr = ("na.lastSeen"
+                         if "lastSeen" in columns(db, "network_addresses")
+                         else "0")
             rows = db.execute(
-                "SELECT na.ip, na.name, n.hwaddr FROM network_addresses na "
+                "SELECT na.ip, na.name, n.hwaddr, %s FROM network_addresses na "
                 "JOIN network n ON n.id = na.network_id ORDER BY na.lastSeen"
+                % seen_expr
             ).fetchall()
-            for ip, name, mac in rows:
-                entry = info.setdefault(ip, {"name": "", "mac": ""})
+            for ip, name, mac, last_seen in rows:
+                entry = info.setdefault(
+                    ip, {"name": "", "mac": "", "last_seen": 0})
                 if name:
                     entry["name"] = name
                 # Docker 版 FTL は LAN の ARP が見えず、MAC 不明の端末には
@@ -173,6 +180,9 @@ def client_info(db):
                 # それは MAC ではないので取り込まない。
                 if mac and not mac.startswith("ip-"):
                     entry["mac"] = mac
+                if last_seen:
+                    entry["last_seen"] = max(entry.get("last_seen") or 0,
+                                              int(last_seen))
         except sqlite3.Error:
             pass
     if "client_by_id" in tables and "name" in columns(db, "client_by_id"):

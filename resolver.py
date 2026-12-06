@@ -37,7 +37,22 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 # 解決の優先順位（小さいほど優先）。STALE な neighbor は「確認済み」と
 # 同等に扱わないため、静的マッピングよりも後ろに置く。
-PRIORITY = {"neighbor": 0, "dhcp_lease": 1, "static": 2, "neighbor_stale": 3}
+# ftl_client は Pi-hole FTL の network テーブル由来（同一セグメントの
+# 実トラフィック観測）。SLAAC / プライバシーアドレス / DHCPv6 の ULA は
+# DHCPv4 リースに載らないため、これが唯一の同定源になる（2026-12-06、
+# RA の DNS 広告を Pi-hole ULA へ切り替えた結果、未解決 ULA が量産
+# されたことへの対処）。実トラフィック観測なのでリースより前に置くが、
+# 自ホストの neighbor（直接確認）よりは後ろ。
+PRIORITY = {"neighbor": 0, "ftl_client": 1, "dhcp_lease": 2,
+            "static": 3, "neighbor_stale": 4}
+
+# FTL 由来の対応が「ルーター越し」の集約である兆候: 同一 MAC が異常に
+# 多くの IP に紐付く。VLAN 分割後はルーテッド越しの全クライアントが
+# ゲートウェイ MAC で FTL に載るため、そのまま観測にすると全端末が
+# ゲートウェイの身元に誤帰属する。1端末が正当に持つアドレスは
+# v4 + SLAAC + プライバシー + DHCPv6 で高々数個なので、閾値を超えた
+# MAC の対応は丸ごと捨てる（同定できない方が誤同定より安全）。
+FTL_NEXT_HOP_THRESHOLD = 8
 
 # neighbor は「今」のテーブルであり、観測時刻よりずっと古い出来事を
 # 語る資格はない。収集ウィンドウ（24時間）+ 余裕を超えて古いイベント
@@ -271,6 +286,43 @@ def neigh_observations(observed_at, scope=""):
     return obs
 
 
+def ftl_observations(client_info, now, scope=""):
+    """FTL の client_info（{ip: {name, mac, last_seen}}）を観測の列にする。
+
+    - MAC 形式が正しい対応だけを採る（FTL の "ip-..." 仮置きや空は除外）。
+    - 同一 MAC が FTL_NEXT_HOP_THRESHOLD を超える IP に紐付く場合は
+      ルーター越しの集約とみなし、その MAC の対応を丸ごと捨てる。
+    - 観測時刻は FTL の lastSeen（無ければ now）。有効期限は観測時刻 +
+      NEIGHBOR_WINDOW_SECONDS で、古い対応が現在の帰属を塗り替えない
+      ようにする。プライバシーアドレスの再利用は事実上起きないため、
+      窓内の誤帰属リスクは小さい。
+    """
+    bindings = []
+    per_mac = {}
+    for ip, entry in (client_info or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        mac = str(entry.get("mac") or "").lower()
+        if not _valid_mac(mac) or not _valid_ip(str(ip)):
+            continue
+        bindings.append((str(ip), mac, entry.get("last_seen")))
+        per_mac[mac] = per_mac.get(mac, 0) + 1
+    obs = []
+    for ip, mac, last_seen in bindings:
+        if per_mac[mac] > FTL_NEXT_HOP_THRESHOLD:
+            continue
+        try:
+            observed_at = int(last_seen) if last_seen else now
+        except (TypeError, ValueError):
+            observed_at = now
+        if observed_at > now:
+            observed_at = now
+        obs.append(AddressBindingObservation(
+            scope, ip, mac, "ftl_client", observed_at,
+            observed_at + NEIGHBOR_WINDOW_SECONDS, "ftl"))
+    return obs
+
+
 # ---------------------------------------------------------------- スナップショット
 
 class SnapshotStore:
@@ -460,7 +512,7 @@ class Resolver:
             # neighbor は現在のテーブル: 観測時刻から収集ウィンドウを
             # 超えて古いイベントには使わない（R13）。過去の出来事は
             # その時刻のスナップショットが決める。
-            if o.source in ("neighbor", "neighbor_stale") \
+            if o.source in ("neighbor", "neighbor_stale", "ftl_client") \
                     and o.observed_at - ts > self.neighbor_window_seconds:
                 continue
             out.append(o)
