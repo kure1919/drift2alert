@@ -163,7 +163,7 @@ class _NullResolver:
         return None
 
 
-def _build_resolver(now):
+def _build_resolver(now, client_info=None):
     """fastlane の同定経路を決める（R18）。
 
     lease-feed 有効で組み立てに成功すれば本線共通の Resolver、
@@ -173,7 +173,7 @@ def _build_resolver(now):
     if not dw.CONFIG["lease_feed"]["enabled"]:
         return None
     try:
-        return dw._make_resolver(now)
+        return dw._make_resolver(now, client_info=client_info)
     except Exception as e:
         print("fastlane: resolver unavailable (%s); treating all "
               "clients as unresolved this run (no legacy fallback "
@@ -348,7 +348,7 @@ def run(now, dry_run=False):
     ip_mac = load_ip_mac()
     # lease-feed 有効時は本線と同じ Resolver で同定する（R03）。
     # 組み立て失敗時の扱いは _build_resolver の R18 規則に従う。
-    resolver = _build_resolver(now)
+    resolver = _build_resolver(now, client_info=info)
     suppressed = load_suppression()
     sent = 0
     # jobs: (JSON 抑制キー or None, event, canary 識別子 or None)
