@@ -41,18 +41,27 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # 実トラフィック観測）。SLAAC / プライバシーアドレス / DHCPv6 の ULA は
 # DHCPv4 リースに載らないため、これが唯一の同定源になる（2026-12-06、
 # RA の DNS 広告を Pi-hole ULA へ切り替えた結果、未解決 ULA が量産
-# されたことへの対処）。実トラフィック観測なのでリースより前に置くが、
-# 自ホストの neighbor（直接確認）よりは後ろ。
-PRIORITY = {"neighbor": 0, "ftl_client": 1, "dhcp_lease": 2,
+# されたことへの対処）。ただし FTL の network テーブルは現在の
+# パケットで確認した結果ではなく、古い対応が残り得る。新しい同定手段は
+# 既存手段で解決できない端末を補完するためにあり、既存の正しい同定を
+# 上書きしない（R29）ため、DHCP リースより後ろに置く。
+PRIORITY = {"neighbor": 0, "dhcp_lease": 1, "ftl_client": 2,
             "static": 3, "neighbor_stale": 4}
 
 # FTL 由来の対応が「ルーター越し」の集約である兆候: 同一 MAC が異常に
 # 多くの IP に紐付く。VLAN 分割後はルーテッド越しの全クライアントが
 # ゲートウェイ MAC で FTL に載るため、そのまま観測にすると全端末が
-# ゲートウェイの身元に誤帰属する。1端末が正当に持つアドレスは
-# v4 + SLAAC + プライバシー + DHCPv6 で高々数個なので、閾値を超えた
-# MAC の対応は丸ごと捨てる（同定できない方が誤同定より安全）。
+# ゲートウェイの身元に誤帰属する。ただし IP 個数だけでは次ホップ判定は
+# 成立しない（R28）: 少数端末の VLAN では閾値未満で誤帰属し、正常な
+# IPv6 端末は一時アドレス込みで閾値を超え得る。主条件は管理者指定の
+# direct_networks（Pi-hole と同一セグメントの CIDR）と next_hop_macs
+# で、この閾値は direct_networks 未設定時のフォールバック防御に限る。
 FTL_NEXT_HOP_THRESHOLD = 8
+
+# FTL 対応の有効期間（lastSeen から）。過去ログへの適用範囲
+# （NEIGHBOR_WINDOW_SECONDS）とは別の概念なので定数を分ける（R32）。
+# 初期値は窓と同じ25時間。lastSeen の更新頻度を実測したら調整する。
+FTL_BINDING_TTL_SECONDS = 25 * 3600
 
 # neighbor は「今」のテーブルであり、観測時刻よりずっと古い出来事を
 # 語る資格はない。収集ウィンドウ（24時間）+ 余裕を超えて古いイベント
@@ -286,17 +295,31 @@ def neigh_observations(observed_at, scope=""):
     return obs
 
 
-def ftl_observations(client_info, now, scope=""):
+def ftl_observations(client_info, now, scope="",
+                     direct_networks=None, next_hop_macs=None):
     """FTL の client_info（{ip: {name, mac, last_seen}}）を観測の列にする。
 
     - MAC 形式が正しい対応だけを採る（FTL の "ip-..." 仮置きや空は除外）。
-    - 同一 MAC が FTL_NEXT_HOP_THRESHOLD を超える IP に紐付く場合は
-      ルーター越しの集約とみなし、その MAC の対応を丸ごと捨てる。
-    - 観測時刻は FTL の lastSeen（無ければ now）。有効期限は観測時刻 +
-      NEIGHBOR_WINDOW_SECONDS で、古い対応が現在の帰属を塗り替えない
-      ようにする。プライバシーアドレスの再利用は事実上起きないため、
-      窓内の誤帰属リスクは小さい。
+    - 観測時刻（FTL lastSeen）が不明・不正・0以下の対応は同定に使わない
+      （R31）。現在時刻で補完すると、更新されていない古い対応の有効期限
+      だけが取り込むたびに延長される（R07 と同じ構造）。
+    - direct_networks（Pi-hole と同一セグメントの CIDR 列）が指定されれば、
+      その範囲内の IP の対応だけを採る（R28 の主条件）。ルーテッド越しの
+      端末は範囲外なので、次ホップ MAC に紐付く IP が1件でも誤帰属しない。
+      未指定の場合はフォールバックとして、同一 MAC が
+      FTL_NEXT_HOP_THRESHOLD を超える IP に紐付く対応を丸ごと捨てる。
+    - next_hop_macs に挙げた MAC の対応は常に対象外（ルーター自身の
+      正当な IP は静的マッピング等で解決する）。
+    - 有効期限は観測時刻 + FTL_BINDING_TTL_SECONDS。プライバシー
+      アドレスの再利用は事実上起きないため、窓内の誤帰属リスクは小さい。
     """
+    nets = []
+    for cidr in direct_networks or []:
+        try:
+            nets.append(ipaddress.ip_network(str(cidr), strict=False))
+        except ValueError:
+            continue
+    excluded = {str(m).lower() for m in next_hop_macs or []}
     bindings = []
     per_mac = {}
     for ip, entry in (client_info or {}).items():
@@ -305,21 +328,30 @@ def ftl_observations(client_info, now, scope=""):
         mac = str(entry.get("mac") or "").lower()
         if not _valid_mac(mac) or not _valid_ip(str(ip)):
             continue
-        bindings.append((str(ip), mac, entry.get("last_seen")))
-        per_mac[mac] = per_mac.get(mac, 0) + 1
-    obs = []
-    for ip, mac, last_seen in bindings:
-        if per_mac[mac] > FTL_NEXT_HOP_THRESHOLD:
+        if mac in excluded:
             continue
         try:
-            observed_at = int(last_seen) if last_seen else now
+            observed_at = int(entry.get("last_seen") or 0)
         except (TypeError, ValueError):
-            observed_at = now
+            continue
+        if observed_at <= 0:
+            continue
+        if nets:
+            addr = ipaddress.ip_address(str(ip))
+            if not any(addr.version == n.version and addr in n
+                       for n in nets):
+                continue
+        bindings.append((str(ip), mac, observed_at))
+        per_mac[mac] = per_mac.get(mac, 0) + 1
+    obs = []
+    for ip, mac, observed_at in bindings:
+        if not nets and per_mac[mac] > FTL_NEXT_HOP_THRESHOLD:
+            continue
         if observed_at > now:
             observed_at = now
         obs.append(AddressBindingObservation(
             scope, ip, mac, "ftl_client", observed_at,
-            observed_at + NEIGHBOR_WINDOW_SECONDS, "ftl"))
+            observed_at + FTL_BINDING_TTL_SECONDS, "ftl"))
     return obs
 
 

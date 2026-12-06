@@ -282,6 +282,17 @@ def _lease_feed_config(lf):
         "freshness_seconds": int(lf.get("freshness_seconds", 3600)),
         "retention_hours": int(lf.get("retention_hours", 48)),
         "static_map_path": _path("static_map_path"),
+        # FTL client_info を同定に使う際の前提条件（R28）。Pi-hole と
+        # 同一セグメントの CIDR 列を指定すると、その範囲内の対応だけを
+        # 採用する。ルーテッド越し（VLAN 分割後）の端末は FTL に
+        # ゲートウェイ MAC で載るため、範囲外を混ぜると全端末が
+        # ゲートウェイに誤帰属する。未指定時は IP 個数による
+        # フォールバックガードのみで守る（警告を出す）。
+        "ftl_direct_networks": [str(c) for c in
+                                lf.get("ftl_direct_networks", [])],
+        # 次ホップ（ルーター等）の MAC。FTL 由来の対応から常に対象外。
+        "ftl_next_hop_macs": [str(m).lower() for m in
+                              lf.get("ftl_next_hop_macs", [])],
     }
 
 
@@ -409,11 +420,14 @@ def collect_all(start, end):
             cur = info.setdefault(ip, {"name": "", "mac": "", "last_seen": 0})
             if entry.get("name"):
                 cur["name"] = entry["name"]
-            if entry.get("mac"):
-                cur["mac"] = entry["mac"]
-            if entry.get("last_seen"):
-                cur["last_seen"] = max(cur.get("last_seen") or 0,
-                                        int(entry["last_seen"]))
+            # MAC と観測時刻は必ず一組で更新する（R30）。MAC 後勝ち＋
+            # 時刻最大値で合成すると、どちらの Pi-hole も観測していない
+            # 組み合わせが生まれ、古い MAC が新しい鮮度を獲得する。
+            in_mac = entry.get("mac") or ""
+            in_ts = int(entry.get("last_seen") or 0)
+            if in_mac and (not cur["mac"] or in_ts > cur["last_seen"]):
+                cur["mac"] = in_mac
+                cur["last_seen"] = in_ts
         for client, domain, count, nx, first_ts, last_ts in data["pairs"]:
             cur = pairs.get((client, domain))
             if cur is None:
@@ -2173,7 +2187,15 @@ def _make_resolver(now, client_info=None):
             observations.append(resolver.AddressBindingObservation(
                 "", ip, mac, "neighbor", now, None, "self"))
     if client_info:
-        observations += resolver.ftl_observations(client_info, now)
+        if not lf["ftl_direct_networks"]:
+            print("drift2alert: lease_feed.ftl_direct_networks is not "
+                  "configured; FTL client bindings are guarded only by "
+                  "the next-hop count fallback (set the Pi-hole segment "
+                  "CIDRs before VLAN segmentation)", file=sys.stderr)
+        observations += resolver.ftl_observations(
+            client_info, now,
+            direct_networks=lf["ftl_direct_networks"],
+            next_hop_macs=lf["ftl_next_hop_macs"])
     return resolver.Resolver(
         observations=observations, store=store, static_map=static_map,
         scope_map=CONFIG["network_scopes"],

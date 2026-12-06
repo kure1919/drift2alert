@@ -41,7 +41,10 @@
   "retention_hours": 48,
   "snapshot_dir": "~/.local/state/drift2alert/lease_snapshots",
   "source_path": "",
-  "static_map_path": ""
+  "static_map_path": "",
+  "_ftl_comment": "FTL client bindings (ip -> MAC from the Pi-hole network table) complement the lease feed for IPv6 ULA clients that DHCPv4 leases cannot attribute. ftl_direct_networks MUST list the Pi-hole segment CIDRs (v4 and ULA): bindings outside them are routed clients wearing the gateway MAC and are dropped. Without it, only a count-based next-hop fallback guards attribution. ftl_next_hop_macs lists router MACs whose FTL bindings are always excluded.",
+  "ftl_direct_networks": [],
+  "ftl_next_hop_macs": []
  },
  "network_scopes": [
   {
