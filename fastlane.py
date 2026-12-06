@@ -13,17 +13,26 @@ at the last WINDOW seconds and checks only those two signals:
     carries the top NX domains and the distinct NX domain count, so
     the verifier can tell OS resolver noise from DGA-shaped labels
 
-It keeps no baseline state. Suppression timestamps live in a small JSON
-file next to the main state DB (fastlane_state.json); an event is only
-marked suppressed after a successful send, so a failed send is retried
-on the next run instead of being lost. Events whose device MAC cannot
-be resolved are skipped: enforcement is MAC-keyed, and a guessed
-identity must never be reported (see docs/integration.md).
+It keeps no baseline state. NX-burst suppression timestamps live in a
+small JSON file next to the main state DB (fastlane_state.json);
+canary suppression is shared with the main lane through the alerts
+table (see below). An event is only marked suppressed after a
+successful send, so a failed send is retried on the next run instead
+of being lost. Events whose device MAC cannot be resolved are
+skipped: enforcement is MAC-keyed, and a guessed identity must never
+be reported (see docs/integration.md).
 
 Notifications are left to activeban itself (it announces bans and
-releases on Talk). The main lane will usually re-report the same
-canary later from its own window; that is harmless (a duplicate ban
-extends the TTL, a protected MAC is refused again).
+releases on Talk). Canary reports are deduplicated against the main
+lane by query identity (MAC + domain + last-seen timestamp) through
+the shared alerts table in the state DB: whichever lane reports a
+probe first records it, and the other lane skips the same query. A
+deliberate re-probe is a new query with a new timestamp and reports
+normally. (Before this, both lanes reported independently and the
+main lane's re-report landed after the 300 s canary TTL, re-firing
+as a fresh ban with a duplicate notification and LLM verification;
+the same shape of duplicate would also burn downstream escalation
+budgets such as flap counts.)
 
 Config: the same config.json as the main lane (the activeban
 section gates everything). Usage: fastlane.py [--dry-run]
@@ -45,8 +54,9 @@ _spec.loader.exec_module(dw)
 WINDOW = 900                # 直近15分だけを見る
 NX_BURST_MIN = 20           # 窓内の NXDOMAIN 最低件数
 NX_BURST_RATIO = 0.5        # 窓内の NXDOMAIN 最低率
-CANARY_SUPPRESS = 3600      # (mac, domain) 単位の再送抑制: 1時間
 NX_SUPPRESS = 3600          # 端末単位の再送抑制: 1時間
+# canary の再送抑制は時間窓ではなくクエリ単位で本線と共有する
+# （_canary_reported / _record_canary）。
 
 CANARY_DOMAIN = dw.CANARY_DOMAIN
 
@@ -173,8 +183,12 @@ def _build_resolver(now):
 
 # ------------------------------------------------------------------ 検知
 
-def find_canary(pairs, info, ip_mac, suppressed, now, resolver=None):
-    """canary 宛のペアを (mac, ip, name, domain, count) で返す。"""
+def find_canary(pairs, info, ip_mac, now, resolver=None):
+    """canary 宛のペアを (mac, ip, name, domain, count, last_seen) で返す。
+
+    重複排除はここでは行わない。送信直前に共有 alerts テーブルで
+    クエリ単位に判定する（_canary_reported）。
+    """
     out = []
     for (ip, domain), (count, _nx, _f, _l) in pairs.items():
         if _is_self_ip(ip):
@@ -186,12 +200,68 @@ def find_canary(pairs, info, ip_mac, suppressed, now, resolver=None):
             print("fastlane: canary from %s skipped (no MAC)" % ip,
                   file=sys.stderr)
             continue
-        if _suppressed(suppressed, "canary|%s|%s" % (mac, domain),
-                       now, CANARY_SUPPRESS):
-            continue
         name = (info.get(ip) or {}).get("name", "")
-        out.append((mac, ip, name, domain, count))
+        out.append((mac, ip, name, domain, count, _l))
     return out
+
+
+# ------------------------------------------------------------------ canary 重複排除（本線と共有）
+
+def _canary_alert_conn(read_only):
+    path = dw.CONFIG["state_path"]
+    if read_only:
+        return sqlite3.connect("file:%s?mode=ro" % path, uri=True,
+                               timeout=5)
+    conn = sqlite3.connect(path, timeout=5)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def _canary_reported(mac, domain, last_seen, now):
+    """このクエリを本線か fastlane のどちらかが報告済みか。
+
+    読めない場合は「未報告」として扱う（報告側に倒す。最悪でも
+    従来通りの重複が1回出るだけで、報告が失われるよりよい）。
+    両レーンが同時に走った場合の競合は残るが、結果は従来の
+    重複1回で、頻度はタイマーの衝突時に限られる。
+    """
+    client, akey = dw.canary_alert_key(mac, domain, last_seen)
+    try:
+        conn = _canary_alert_conn(read_only=True)
+        try:
+            row = conn.execute(
+                "SELECT ts FROM alerts WHERE client = ?"
+                " AND kind = 'CANARY' AND akey = ?",
+                (client, akey)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print("fastlane: canary dedupe check failed (%s); reporting "
+              "anyway" % e, file=sys.stderr)
+        return False
+    return row is not None and row[0] >= now - 86400
+
+
+def _record_canary(mac, domain, last_seen, now):
+    """送信成功した canary を共有 alerts テーブルに記録する。
+
+    記録に失敗しても報告自体は済んでいるので致命ではない
+    （本線が同じクエリを再報告する可能性が残るだけ）。
+    """
+    client, akey = dw.canary_alert_key(mac, domain, last_seen)
+    try:
+        conn = _canary_alert_conn(read_only=False)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO alerts"
+                    " (client, kind, akey, ts) VALUES (?, 'CANARY', ?, ?)",
+                    (client, akey, now))
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print("fastlane: canary dedupe record failed (%s)" % e,
+              file=sys.stderr)
 
 
 def find_nx_burst(pairs, info, ip_mac, suppressed, now, resolver=None):
@@ -281,19 +351,25 @@ def run(now, dry_run=False):
     resolver = _build_resolver(now)
     suppressed = load_suppression()
     sent = 0
+    # jobs: (JSON 抑制キー or None, event, canary 識別子 or None)
     jobs = []
     if cfg["canary"]:
-        for mac, ip, name, domain, count in find_canary(
-                pairs, info, ip_mac, suppressed, now, resolver=resolver):
-            jobs.append(("canary|%s|%s" % (mac, domain),
-                         canary_event(mac, ip, name, domain, count)))
+        for mac, ip, name, domain, count, last_seen in find_canary(
+                pairs, info, ip_mac, now, resolver=resolver):
+            if _canary_reported(mac, domain, last_seen, now):
+                continue
+            jobs.append((None,
+                         canary_event(mac, ip, name, domain, count),
+                         (mac, domain, last_seen)))
     if "NX_SPIKE" in cfg["report_kinds"]:
         for mac, ip, name, total, nx, top_nx, nx_distinct in find_nx_burst(
                 pairs, info, ip_mac, suppressed, now, resolver=resolver):
             jobs.append(("nx|%s" % mac,
                          nx_event(mac, ip, name, total, nx,
-                                  top_nx, nx_distinct)))
-    for key, event in jobs:
+                                  top_nx, nx_distinct),
+                         None))
+    for key, event, canary in jobs:
+        label = key if key is not None else "canary|%s|%s|%d" % canary
         if dry_run:
             print("fastlane dry-run: %s"
                   % json.dumps(event, ensure_ascii=False), file=sys.stderr)
@@ -303,12 +379,16 @@ def run(now, dry_run=False):
             res = dw.send_activeban(event)
         except Exception as e:
             # 抑制を記録しないので、次回実行で再試行される。
-            print("fastlane: send failed (%s): %s" % (key, e),
+            print("fastlane: send failed (%s): %s" % (label, e),
                   file=sys.stderr)
             continue
         print("fastlane report (%s): %s"
-              % (key, json.dumps(res, ensure_ascii=False)), file=sys.stderr)
-        suppressed[key] = now
+              % (label, json.dumps(res, ensure_ascii=False)),
+              file=sys.stderr)
+        if canary is not None:
+            _record_canary(canary[0], canary[1], canary[2], now)
+        if key is not None:
+            suppressed[key] = now
         sent += 1
     if not dry_run:
         save_suppression(suppressed, now)
