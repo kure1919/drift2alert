@@ -1862,18 +1862,46 @@ def build_activeban_event(conn, identity, kind, now):
     return None
 
 
+def canary_alert_key(identity_or_mac, domain, last_seen):
+    """canary 報告の重複排除キー (alerts の client, akey)。
+
+    同じクエリを fastlane（5分間隔）と本線（30分間隔）が両方拾うため、
+    抑制はレーン間で共有し、キーは時間窓ではなくクエリ自体の同一性
+    （MAC + ドメイン + 最終観測時刻）で作る。意図的な撃ち直しは新しい
+    last_seen になるので通常通り報告される。identity の MAC の
+    大文字小文字はここで正規化する（id_pairs の identity と fastlane の
+    解決 MAC で表記が揺れ得るため）。
+    """
+    s = identity_or_mac
+    if s.startswith("mac:"):
+        client = "mac:" + s[4:].lower()
+    elif _MAC_RE.match(s.lower()):
+        client = "mac:" + s.lower()
+    else:
+        client = s
+    return client, "%s@%d" % (domain, int(last_seen))
+
+
 def check_canary(conn, now):
-    """カナリアドメインへの問い合わせを拾う（直近1時間、10分間は再送しない）。"""
+    """カナリアドメインへの問い合わせを拾う（直近1時間）。
+
+    再送抑制はクエリ単位で fastlane と共有する（canary_alert_key）。
+    旧方式（10分の時間抑制）は、canary の TTL 300秒より本線の間隔
+    30分の方が長いため、期限切れ後に同じクエリを新規バンとして
+    再報告し、通知と LLM 検証が重複していた（2026-12-06 実証）。
+    同じ理屈で、同一エピソードの再報告は下流のエスカレーション
+    （flap カウント等）の予算も余分に消費する。
+    """
     out = []
     rows = conn.execute(
-        "SELECT identity, domain, recent_count FROM id_pairs "
+        "SELECT identity, domain, recent_count, last_seen FROM id_pairs "
         "WHERE (domain = ? OR domain LIKE ?) AND last_seen >= ?",
         (CANARY_DOMAIN, "%." + CANARY_DOMAIN, now - HOUR)).fetchall()
-    for ident, domain, count in rows:
-        if already_alerted(conn, ident, "CANARY", domain, now,
-                            days=10.0 / 1440):
+    for ident, domain, count, last_seen in rows:
+        client, akey = canary_alert_key(ident, domain, last_seen)
+        if already_alerted(conn, client, "CANARY", akey, now, days=1):
             continue
-        out.append((ident, domain, count))
+        out.append((ident, domain, count, last_seen))
     return out
 
 
@@ -1943,7 +1971,7 @@ def queue_bridge_events(conn, findings, now):
             (now, identity, kind, json.dumps(event, ensure_ascii=False)))
         queued += 1
     if cfg["canary"]:
-        for identity, domain, count in check_canary(conn, now):
+        for identity, domain, count, last_seen in check_canary(conn, now):
             event = build_canary_event(conn, identity, domain, count)
             conn.execute(
                 "INSERT INTO bridge_outbox (queued_at, identity, kind, event) "
@@ -1952,7 +1980,9 @@ def queue_bridge_events(conn, findings, now):
                  json.dumps(event, ensure_ascii=False)))
             # 再送抑制は「積んだ時点」で記録する。送信リトライは outbox が
             # 担うので、抑制が先に効いてもイベントは失われない。
-            record_alert(conn, identity, "CANARY", domain, now)
+            # キーは fastlane と共有するクエリ単位（canary_alert_key）。
+            client, akey = canary_alert_key(identity, domain, last_seen)
+            record_alert(conn, client, "CANARY", akey, now)
             queued += 1
     return queued
 
