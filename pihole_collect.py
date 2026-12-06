@@ -167,8 +167,8 @@ def client_info(db):
                          else "0")
             rows = db.execute(
                 "SELECT na.ip, na.name, n.hwaddr, %s FROM network_addresses na "
-                "JOIN network n ON n.id = na.network_id ORDER BY na.lastSeen"
-                % seen_expr
+                "JOIN network n ON n.id = na.network_id ORDER BY %s"
+                % (seen_expr, seen_expr)
             ).fetchall()
             for ip, name, mac, last_seen in rows:
                 entry = info.setdefault(
@@ -177,12 +177,13 @@ def client_info(db):
                     entry["name"] = name
                 # Docker 版 FTL は LAN の ARP が見えず、MAC 不明の端末には
                 # hwaddr に "ip-<アドレス>" という仮置き文字列を入れる。
-                # それは MAC ではないので取り込まない。
-                if mac and not mac.startswith("ip-"):
+                # それは MAC ではないので取り込まない。MAC と観測時刻は
+                # 一組で更新し、古い MAC に新しい時刻を付けない（R33）。
+                ts = int(last_seen or 0)
+                if mac and not mac.startswith("ip-") \
+                        and (not entry["mac"] or ts >= entry["last_seen"]):
                     entry["mac"] = mac
-                if last_seen:
-                    entry["last_seen"] = max(entry.get("last_seen") or 0,
-                                              int(last_seen))
+                    entry["last_seen"] = ts
         except sqlite3.Error:
             pass
     if "client_by_id" in tables and "name" in columns(db, "client_by_id"):
