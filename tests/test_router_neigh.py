@@ -158,5 +158,26 @@ check("old events beyond neighbor window are not repainted",
       res.resolve("192.168.10.55",
                   T0 - resolver.NEIGHBOR_WINDOW_SECONDS - 1) is None)
 
+# --- R42: IPv6 notation normalization -----------------------------------
+entries = [entry("fd3c:5b49:b4ca:0010:0000:0000:0000:0001",
+                 "br-lan.10", MAC, "REACHABLE")]
+res = resolver.Resolver(observations=obs_of(entries))
+check("R42: expanded notation in table, compressed query resolves",
+      res.resolve("fd3c:5b49:b4ca:10::1", T0) == MAC)
+check("R42: expanded query also resolves",
+      res.resolve("FD3C:5B49:B4CA:0010:0000:0000:0000:0001", T0) == MAC)
+res = resolver.Resolver(
+    static_map={"fd3c:5b49:b4ca:0010:0000:0000:0000:0001": MAC})
+check("R42: static map keys normalized too",
+      res.resolve("fd3c:5b49:b4ca:10::1", T0) == MAC)
+
+# --- R43: future mtime ---------------------------------------------------
+check("R43: far-future fetched_at drops the source",
+      obs_of([entry("192.168.10.55", "br-lan.10", MAC, "REACHABLE")],
+             fetched_at=T0 + 10 * 86400, now=T0) == [])
+check("R43: small clock skew is absorbed",
+      len(obs_of([entry("192.168.10.55", "br-lan.10", MAC, "REACHABLE")],
+                 fetched_at=T0 + 120, now=T0)) == 1)
+
 print("%d/%d passed" % (passed, passed + failed))
 sys.exit(1 if failed else 0)
