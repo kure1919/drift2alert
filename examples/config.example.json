@@ -44,7 +44,11 @@
   "static_map_path": "",
   "_ftl_comment": "FTL client bindings (ip -> MAC from the Pi-hole network table) complement the lease feed for IPv6 ULA clients that DHCPv4 leases cannot attribute. ftl_direct_networks MUST list the Pi-hole segment CIDRs (v4 and ULA): bindings outside them are routed clients wearing the gateway MAC and are dropped. Without it, only a count-based next-hop fallback guards attribution. ftl_next_hop_macs lists router MACs whose FTL bindings are always excluded.",
   "ftl_direct_networks": [],
-  "ftl_next_hop_macs": []
+  "ftl_next_hop_macs": [],
+  "_router_neigh_comment": "Router neighbor-feed: an external collector drops the router's ARP/NDP table (`ip -j neigh show` or plain `ip neigh show`) at router_neigh_path, atomically and only after a successful fetch; the file mtime is the fetch time and a stalled collector drops the source instead of extending freshness. This is the only attribution source for dynamic IPv6 addresses (SLAAC / privacy) behind the router after VLAN segmentation. router_neigh_interfaces MUST map each LAN interface to its CIDRs: entries on other interfaces (WAN next-hops) or outside the interface CIDRs are dropped, link-local addresses are always excluded, and without the map the source stays disabled.",
+  "router_neigh_path": "",
+  "router_neigh_interfaces": {},
+  "router_neigh_freshness_seconds": 3600
  },
  "network_scopes": [
   {

@@ -45,8 +45,16 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # パケットで確認した結果ではなく、古い対応が残り得る。新しい同定手段は
 # 既存手段で解決できない端末を補完するためにあり、既存の正しい同定を
 # 上書きしない（R29）ため、DHCP リースより後ろに置く。
-PRIORITY = {"neighbor": 0, "dhcp_lease": 1, "ftl_client": 2,
-            "static": 3, "neighbor_stale": 4}
+# router_neighbor はルーター（maia）の ARP/NDP テーブル由来。L3 越し
+# （VLAN 分割後）の IPv6 動的アドレス（SLAAC / プライバシーアドレス）は
+# DHCP リースにも FTL（同一セグメント限定）にも載らないため、これが
+# 唯一の同定源になる（R38）。実トラフィックで確認された対応なので
+# DHCP リースより前に置くが、取得時刻はテーブル読み取り時刻であって
+# 端末との通信確認時刻ではない（R41）。STALE は新鮮扱いせず、
+# ローカル neighbor の STALE と同じ最下位に置く。
+PRIORITY = {"neighbor": 0, "router_neighbor": 1, "dhcp_lease": 2,
+            "ftl_client": 3, "static": 4,
+            "neighbor_stale": 5, "router_neighbor_stale": 5}
 
 # FTL 由来の対応が「ルーター越し」の集約である兆候: 同一 MAC が異常に
 # 多くの IP に紐付く。VLAN 分割後はルーテッド越しの全クライアントが
@@ -291,6 +299,125 @@ def neigh_observations(observed_at, scope=""):
            for ip, mac in sorted(fresh.items())]
     obs += [AddressBindingObservation(scope, ip, mac, "neighbor_stale",
                                       observed_at, None, "neigh")
+            for ip, mac in sorted(stale.items())]
+    return obs
+
+
+def _neigh_entries(text):
+    """neighbor テーブルの生エントリ列 [(dst, dev, mac, states)] を返す。
+
+    `ip -j neigh show` の JSON と `ip neigh show` のテキストの両対応。
+    OpenWrt の ip は ip-tiny の場合 JSON 出力が無いため、コレクタが
+    どちらで取得しても読めるようにする。
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            raw = json.loads(text)
+        except Exception:
+            return []
+        out = []
+        for e in raw:
+            if not isinstance(e, dict):
+                continue
+            states = e.get("state") or []
+            if isinstance(states, str):
+                states = [states]
+            out.append((e.get("dst") or "", e.get("dev") or "",
+                        (e.get("lladdr") or "").lower(),
+                        {str(s).upper() for s in states}))
+        return out
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dst = parts[0]
+        dev = mac = ""
+        states = set()
+        i = 1
+        while i < len(parts):
+            tok = parts[i]
+            if tok == "dev" and i + 1 < len(parts):
+                dev = parts[i + 1]
+                i += 2
+            elif tok == "lladdr" and i + 1 < len(parts):
+                mac = parts[i + 1].lower()
+                i += 2
+            else:
+                # router / proxy 等のフラグと末尾の NUD 状態がここに来る
+                states.add(tok.upper())
+                i += 1
+        out.append((dst, dev, mac, states))
+    return out
+
+
+def parse_router_neigh(text, interface_map):
+    """ルーターの neighbor テーブルを (fresh, stale) の {ip: mac} に変換する。
+
+    interface_map は {インタフェース名: [CIDR, ...]} の管理者指定（R39）。
+    対象インタフェースに載り、かつそのインタフェースの CIDR に含まれる
+    アドレスだけを採用する。WAN 側やトランジットの次ホップを端末 MAC
+    として取り込まないための主条件で、未指定・全て不正なら情報源ごと
+    無効化する（R36 と同じ fail-closed。推測で緩めない）。
+    リンクローカル（fe80::/10）はインタフェーススコープが無いと区別
+    できないため対象外（R40）。目的は ULA/GUA の端末同定。
+    """
+    fresh, stale = {}, {}
+    nets = {}
+    for dev, cidrs in (interface_map or {}).items():
+        parsed = []
+        for cidr in cidrs or []:
+            try:
+                parsed.append(ipaddress.ip_network(str(cidr), strict=False))
+            except ValueError:
+                continue
+        if parsed:
+            nets[str(dev)] = parsed
+    if not nets:
+        return fresh, stale
+    for dst, dev, mac, states in _neigh_entries(text):
+        if dev not in nets or not _MAC_RE.match(mac):
+            continue
+        try:
+            addr = ipaddress.ip_address(dst)
+        except ValueError:
+            continue
+        if addr.is_link_local or addr.is_multicast \
+                or addr.is_unspecified or addr.is_loopback:
+            continue
+        if not any(addr in n for n in nets[dev]):
+            continue
+        if states & _DEAD_STATES:
+            continue
+        if states & _FRESH_STATES:
+            fresh[dst] = mac
+            stale.pop(dst, None)
+        elif "STALE" in states and dst not in fresh:
+            stale[dst] = mac
+    return fresh, stale
+
+
+def router_neigh_observations(text, fetched_at, now, interface_map,
+                              freshness_seconds=3600, scope=""):
+    """ルーター neighbor テーブルを観測の列にする。
+
+    fetched_at はコレクタが取得に成功した時刻（ファイル mtime）。
+    取得が止まったら古いテーブルを現在時刻の情報として取り込まず、
+    freshness_seconds を超えたら情報源ごと落とす（R41。lease-feed の
+    mtime 契約と同じ）。観測時刻は fetched_at であって now ではない。
+    """
+    if fetched_at <= 0 or now - fetched_at > freshness_seconds:
+        return []
+    fresh, stale = parse_router_neigh(text, interface_map)
+    obs = [AddressBindingObservation(scope, ip, mac, "router_neighbor",
+                                     fetched_at, None, "router-neigh")
+           for ip, mac in sorted(fresh.items())]
+    obs += [AddressBindingObservation(scope, ip, mac,
+                                      "router_neighbor_stale",
+                                      fetched_at, None, "router-neigh")
             for ip, mac in sorted(stale.items())]
     return obs
 
@@ -554,7 +681,8 @@ class Resolver:
             # neighbor は現在のテーブル: 観測時刻から収集ウィンドウを
             # 超えて古いイベントには使わない（R13）。過去の出来事は
             # その時刻のスナップショットが決める。
-            if o.source in ("neighbor", "neighbor_stale", "ftl_client") \
+            if o.source in ("neighbor", "neighbor_stale", "ftl_client",
+                            "router_neighbor", "router_neighbor_stale") \
                     and o.observed_at - ts > self.neighbor_window_seconds:
                 continue
             out.append(o)

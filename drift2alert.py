@@ -293,6 +293,22 @@ def _lease_feed_config(lf):
         # 次ホップ（ルーター等）の MAC。FTL 由来の対応から常に対象外。
         "ftl_next_hop_macs": [str(m).lower() for m in
                               lf.get("ftl_next_hop_macs", [])],
+        # router neighbor-feed（R38-R41）: ルーターの ARP/NDP テーブル
+        # ダンプ（`ip -j neigh show` または `ip neigh show`）を外部
+        # コレクタが置くファイル。mtime が取得成功時刻という契約は
+        # lease-feed と同じ。router_neigh_interfaces は
+        # {インタフェース名: [CIDR, ...]} の管理者指定で、対象外
+        # インタフェース（WAN 等）の次ホップ混入を防ぐ主条件。
+        # 未指定なら情報源は無効（推測で緩めない）。
+        "router_neigh_path": _path("router_neigh_path"),
+        "router_neigh_interfaces": {
+            str(dev): [str(c) for c in (cidrs or [])]
+            for dev, cidrs in
+            (lf.get("router_neigh_interfaces") or {}).items()
+        },
+        "router_neigh_freshness_seconds": int(
+            lf.get("router_neigh_freshness_seconds",
+                   lf.get("freshness_seconds", 3600))),
     }
 
 
@@ -2212,6 +2228,38 @@ def _make_resolver(now, client_info=None):
             client_info, now,
             direct_networks=lf["ftl_direct_networks"],
             next_hop_macs=lf["ftl_next_hop_macs"])
+    if lf["router_neigh_path"]:
+        if not lf["router_neigh_interfaces"]:
+            print("drift2alert: router_neigh_path is set but "
+                  "router_neigh_interfaces is not configured; router "
+                  "neighbor source disabled (interface/CIDR constraints "
+                  "are required, R39)", file=sys.stderr)
+        else:
+            try:
+                fetched_at = int(os.path.getmtime(
+                    lf["router_neigh_path"]))
+                if fetched_at > now:
+                    print("drift2alert: router neigh mtime is in the "
+                          "future (%d > %d); clamped to now"
+                          % (fetched_at, now), file=sys.stderr)
+                    fetched_at = now
+                with open(lf["router_neigh_path"],
+                          encoding="utf-8", errors="replace") as f:
+                    neigh_text = f.read()
+                rn_obs = resolver.router_neigh_observations(
+                    neigh_text, fetched_at, now,
+                    lf["router_neigh_interfaces"],
+                    freshness_seconds=lf[
+                        "router_neigh_freshness_seconds"])
+                if not rn_obs and now - fetched_at > lf[
+                        "router_neigh_freshness_seconds"]:
+                    print("drift2alert: router neigh feed is stale "
+                          "(fetched_at=%d); source dropped, freshness "
+                          "not extended" % fetched_at, file=sys.stderr)
+                observations += rn_obs
+            except Exception as e:
+                print("drift2alert: router neigh feed unreadable, "
+                      "ignored: %s" % e, file=sys.stderr)
     return resolver.Resolver(
         observations=observations, store=store, static_map=static_map,
         scope_map=CONFIG["network_scopes"],
