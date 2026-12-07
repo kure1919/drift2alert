@@ -2179,13 +2179,22 @@ def _make_resolver(now, client_info=None):
         retention_seconds=lf["retention_hours"] * HOUR)
     if lf["source_path"]:
         try:
-            fetched_at = int(os.path.getmtime(lf["source_path"]))
+            # mtime と内容は同じ fd から取る（R44）。別々に取ると、
+            # 間にコレクタが原子的に置き換えた場合に古い取得時刻と
+            # 新しい内容が組み合わさる。
+            with open(lf["source_path"], encoding="utf-8",
+                      errors="replace") as f:
+                fetched_at = int(os.fstat(f.fileno()).st_mtime)
+                lease_text = f.read()
+            if fetched_at > now + 300:
+                # 大幅に未来の mtime は鮮度延長になるため取り込まない
+                # （R43/R37 と同じ構造）。数分のずれだけ吸収する。
+                raise ValueError(
+                    "lease source mtime far in the future (%d > %d)"
+                    % (fetched_at, now))
             if fetched_at > now:
-                print("drift2alert: lease source mtime is in the future "
-                      "(%d > %d); clamped to now" % (fetched_at, now),
-                      file=sys.stderr)
                 fetched_at = now
-            sid = store.ingest_file(lf["source_path"], fetched_at)
+            sid = store.ingest_text(lease_text, fetched_at)
             print("drift2alert: lease snapshot ingested: %s "
                   "(fetched_at=%d)" % (sid, fetched_at), file=sys.stderr)
             if store.last_bad_lines:
@@ -2236,16 +2245,15 @@ def _make_resolver(now, client_info=None):
                   "are required, R39)", file=sys.stderr)
         else:
             try:
-                fetched_at = int(os.path.getmtime(
-                    lf["router_neigh_path"]))
-                if fetched_at > now:
-                    print("drift2alert: router neigh mtime is in the "
-                          "future (%d > %d); clamped to now"
-                          % (fetched_at, now), file=sys.stderr)
-                    fetched_at = now
+                # mtime と内容は同じ fd から取る（R44）
                 with open(lf["router_neigh_path"],
                           encoding="utf-8", errors="replace") as f:
+                    fetched_at = int(os.fstat(f.fileno()).st_mtime)
                     neigh_text = f.read()
+                if fetched_at > now + 300:
+                    print("drift2alert: router neigh mtime far in the "
+                          "future (%d > %d); source dropped"
+                          % (fetched_at, now), file=sys.stderr)
                 rn_obs = resolver.router_neigh_observations(
                     neigh_text, fetched_at, now,
                     lf["router_neigh_interfaces"],

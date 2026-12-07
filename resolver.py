@@ -99,6 +99,20 @@ _FRESH_STATES = {"REACHABLE", "DELAY", "PROBE", "NOARP", "PERMANENT"}
 _DEAD_STATES = {"FAILED", "INCOMPLETE", "NONE"}
 
 
+def normalize_ip(text):
+    """IP アドレス表記を正規化する（R42）。
+
+    IPv6 は同じアドレスでも表記が揺れる（ゼロ圧縮・先行ゼロ・大文字）。
+    Pi-hole とルーターで表記が違うと文字列完全一致の検索が外れるため、
+    登録側と検索側の両方でこの形に揃える。不正な文字列はそのまま返す
+    （検証は呼び出し側の責務で、ここで握り潰さない）。
+    """
+    try:
+        return str(ipaddress.ip_address(str(text).strip()))
+    except ValueError:
+        return str(text)
+
+
 @dataclass(frozen=True)
 class AddressBindingObservation:
     network_scope: str
@@ -108,6 +122,10 @@ class AddressBindingObservation:
     observed_at: int
     lease_expires_at: Optional[int]   # リース満了 epoch。無期限・非リースは None
     snapshot_id: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "ip_address",
+                           normalize_ip(self.ip_address))
 
 
 def _valid_ip(text):
@@ -209,7 +227,7 @@ def parse_static_map(text):
     for ip, mac in items:
         mac = str(mac).lower()
         if _valid_ip(str(ip)) and _MAC_RE.match(mac):
-            out[str(ip)] = mac
+            out[normalize_ip(ip)] = mac
     if not out:
         raise ValueError("static map has no valid entries")
     return out
@@ -257,9 +275,9 @@ def parse_neigh_json(text, local_prefixes=None):
         if states & _DEAD_STATES:
             continue
         if states & _FRESH_STATES:
-            fresh[dst] = mac
+            fresh[normalize_ip(dst)] = mac
         elif "STALE" in states:
-            stale[dst] = mac
+            stale[normalize_ip(dst)] = mac
     return fresh, stale
 
 
@@ -393,10 +411,10 @@ def parse_router_neigh(text, interface_map):
         if states & _DEAD_STATES:
             continue
         if states & _FRESH_STATES:
-            fresh[dst] = mac
-            stale.pop(dst, None)
-        elif "STALE" in states and dst not in fresh:
-            stale[dst] = mac
+            fresh[normalize_ip(dst)] = mac
+            stale.pop(normalize_ip(dst), None)
+        elif "STALE" in states and normalize_ip(dst) not in fresh:
+            stale[normalize_ip(dst)] = mac
     return fresh, stale
 
 
@@ -411,6 +429,13 @@ def router_neigh_observations(text, fetched_at, now, interface_map,
     """
     if fetched_at <= 0 or now - fetched_at > freshness_seconds:
         return []
+    if fetched_at > now + 300:
+        # 大幅に未来の mtime は採用しない（R43、R37 と同じ構造）。
+        # now へ切り詰めると、未来時刻に追いつくまで読むたびに
+        # 新鮮な取得として扱われ続ける。数分の時刻ずれだけ吸収する。
+        return []
+    if fetched_at > now:
+        fetched_at = now
     fresh, stale = parse_router_neigh(text, interface_map)
     obs = [AddressBindingObservation(scope, ip, mac, "router_neighbor",
                                      fetched_at, None, "router-neigh")
@@ -665,7 +690,8 @@ class Resolver:
                  neighbor_window_seconds=NEIGHBOR_WINDOW_SECONDS):
         self._observations = list(observations)
         self.store = store
-        self.static_map = dict(static_map or {})
+        self.static_map = {normalize_ip(k): v
+                           for k, v in (static_map or {}).items()}
         self.scopes = ScopeMap(scope_map, default_scope)
         self.neighbor_window_seconds = neighbor_window_seconds
         self.conflicts = []
@@ -704,6 +730,7 @@ class Resolver:
 
     def resolve(self, ip, ts):
         """(ip, ts) の MAC を返す。引けなければ None（捏造しない）。"""
+        ip = normalize_ip(ip)
         cands = self._candidates(ip, ts)
         if not cands:
             return None
