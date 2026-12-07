@@ -107,8 +107,9 @@ Talk notification, that cannot reach back into the monitor.
 
 ### Device identity and its limits
 
-Devices are identified by MAC address (learned from the Pi-hole data
-and ARP), because IPs are reassigned by DHCP. Two honest limits:
+Devices are identified by MAC address, because IPs are reassigned by
+DHCP and IPv6 privacy addresses rotate. IP→MAC resolution goes
+through the staged resolver described below. Two honest limits:
 
 - Attribution is an approximation. Collection aggregates by IP, so
   when an IP changes hands inside a collection window, the window's
@@ -125,8 +126,12 @@ and ARP), because IPs are reassigned by DHCP. Two honest limits:
 
 A MAC is only visible inside its own L2 segment, so once the LAN is
 split into VLANs, clients behind the router reach the Pi-hole with an
-IP only. The optional lease feed (`lease_feed` in the config) closes
-that gap with a staged fallback implemented in `resolver.py`:
+IP only. Dynamic IPv6 addresses (SLAAC / privacy / DHCPv6) are not in
+DHCPv4 leases at all. The optional lease feed (`lease_feed` in the
+config) closes those gaps with a staged fallback implemented in
+`resolver.py`. A new source only ever *complements* the ones before
+it — it never overwrites a correct attribution an existing source
+already made:
 
 1. the monitor's own neighbor table (state-filtered: FAILED/INCOMPLETE
    entries are dropped, STALE is demoted below every other source).
@@ -134,7 +139,18 @@ that gap with a staged fallback implemented in `resolver.py`:
    events inside the current collection window (25 h); older events
    are decided by the timestamped sources below, never by today's
    neighbor state;
-2. DHCP lease snapshots in dnsmasq lease format, kept as timestamped
+2. the router's neighbor table (ARP/NDP), fetched by an external
+   collector into a file (`router_neigh_path`) under the same
+   mtime-is-fetch-time contract as the lease feed. This is the one
+   source that can attribute dynamic IPv6 addresses behind the
+   router. It is constrained by administrator configuration
+   (`router_neigh_interfaces`: interface → CIDRs) — entries on other
+   interfaces (WAN next-hops) or outside the interface's CIDRs are
+   dropped, link-local addresses are always excluded, and without
+   the map the source stays disabled rather than guessing. STALE
+   entries are demoted to the bottom tier, below DHCP leases and the
+   static map;
+3. DHCP lease snapshots in dnsmasq lease format, kept as timestamped
    files — an event is resolved with the newest snapshot at or before
    the event, so old logs are never re-attributed with today's table,
    and a corrupt ingest never destroys the last good snapshot. The
@@ -143,7 +159,22 @@ that gap with a staged fallback implemented in `resolver.py`:
    after a successful fetch, so a dead collector lets the feed go
    stale (default freshness bound: 1 hour) instead of keeping it
    artificially fresh;
-3. a static IP→MAC map for hand-configured devices.
+4. Pi-hole FTL client bindings (IP→MAC from the FTL network table),
+   which attribute same-segment IPv6 clients that DHCPv4 leases
+   cannot. Guarded by `ftl_direct_networks` (the Pi-hole segment
+   CIDRs): bindings outside them are routed clients wearing the
+   gateway MAC and are dropped, as are bindings for configured
+   next-hop MACs (`ftl_next_hop_macs`). Bindings with an unknown
+   last-seen time are never used for identification;
+5. a static IP→MAC map for hand-configured devices;
+6. STALE neighbor entries (local and router), as a last resort.
+
+IP addresses are normalized (IPv6 zero compression, leading zeros,
+case) at registration and lookup, so notation differences between
+the Pi-hole, the router, and the config cannot break attribution.
+Collectors are deliberately separate per source, each behind its own
+read-only forced-command key: one collector's death drops only its
+own source (freshness expiry), never the others.
 
 Attribution is decided per event by this resolver and recorded at
 merge time (per-hour attribution is stored in `id_hourly`); it is
@@ -192,8 +223,13 @@ The probe's design and the receiving side are specified in §7
 
 ## Companions in this repo
 
-- `drift2alert.py` — the monitor (single file, stdlib only)
+- `drift2alert.py` — the monitor (stdlib only)
+- `resolver.py` — IP→MAC resolution across routers (lease feed,
+  router neighbor-feed, FTL client bindings, static map)
+- `fastlane.py` — the 5-minute tripwire lane (canary + NX bursts)
 - `pihole_collect.py` — the on-node collector (read-only FTL queries)
+- `intel_fetch.py` — daily threat-intel list refresh with sanity gates
+- `tests/` — the test suite (run each `tests/test_*.py` directly)
 - `dns_audit.py` — a one-shot full-history audit: cross-checks the
   whole FTL retention window (e.g. 91 days) against threat-intel and
   structural screening and writes a Markdown report. It answers "has
