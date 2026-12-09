@@ -213,7 +213,7 @@ def collect(db, start, end):
     pairs = [list(r) for r in db.execute(pairs_sql, (start, end)).fetchall()]
 
     hourly_sql = """
-        SELECT {client}, (q.timestamp / 3600) * 3600, COUNT(*), {nx}
+        SELECT {client}, (CAST(q.timestamp AS INTEGER) / 3600) * 3600, COUNT(*), {nx}
         FROM {frm}
         WHERE q.timestamp >= ? AND q.timestamp < ?
         GROUP BY 1, 2
