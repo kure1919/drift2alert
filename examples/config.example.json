@@ -1,10 +1,11 @@
 {
  "_comment": "drift2alert configuration. Place at ~/.config/drift2alert/config.json (or set DRIFT2ALERT_CONFIG). Nextcloud credentials do NOT belong here; see nextcloud-config.example.json.",
  "activeban": {
-  "_comment": "Optional bridge to activeban. Only dangerous signals (report_kinds) and the canary probe are reported; NEW_PAIR / NEW_CLIENT are discovery signals and are never reported. ssh_host is the activeban host's forced-command account.",
+  "_comment": "Optional bridge to activeban. Only dangerous signals (report_kinds) and the canary probe are reported; NEW_PAIR / NEW_CLIENT are discovery signals and are never reported. ssh_host is the activeban host's forced-command account. nx_evidence_timeout_seconds bounds the extra FTL query that fetches top NX domains for an NX_SPIKE report (default 15); its failure never blocks the report.",
   "canary": true,
   "canary_ttl_seconds": 300,
   "enabled": false,
+  "nx_evidence_timeout_seconds": 15,
   "report_kinds": [
    "NX_SPIKE"
   ],
@@ -26,6 +27,7 @@
  "intel": {
   "_comment": "Optional threat-intel matching (INTEL findings). Use high-precision malware/C2/phishing domain feeds only - a hit is reported to activeban as trigger 'intel' when INTEL is in report_kinds. The list file (one domain per line) is refreshed daily by intel_fetch.py from intel_sources.",
   "enabled": false,
+  "nx_evidence_timeout_seconds": 15,
   "name": "urlhaus+openphish",
   "path": "~/.config/drift2alert/intel_domains.txt"
  },
@@ -37,6 +39,7 @@
  "lease_feed": {
   "_comment": "Optional lease feed: resolve MACs for clients behind a router (other VLANs) from DHCP lease snapshots and a static map, via resolver.py (neighbor -> lease snapshot -> static map). source_path, if set, is a local lease file ingested at each run (fetch it with scp etc. beforehand); its mtime is taken as the fetch time, so the collector must replace the file atomically (write to a temp name, then rename) and only after a successful fetch — a stalled collector then stops refreshing the feed instead of keeping it alive. Snapshots are kept in snapshot_dir and the newest snapshot at-or-before each event is used, so old logs are never re-attributed with today's table. freshness_seconds bounds how old the last successful fetch may be before DHCP bindings stop resolving (default 3600; raise it if your collector runs less often). Collector alignment: fetch at least as often as the fastest lane ingests (e.g. every 5 min with a 5-minute fast lane); snapshots are retained 48 h by default, covering the ~25 h log re-collection window, and a binding that lives shorter than the collector interval can be missed between fetches (an accepted polling race).",
   "enabled": false,
+  "nx_evidence_timeout_seconds": 15,
   "freshness_seconds": 3600,
   "retention_hours": 48,
   "snapshot_dir": "~/.local/state/drift2alert/lease_snapshots",

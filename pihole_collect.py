@@ -6,6 +6,8 @@
 
 使い方:
   python3 - --db /srv/pi-hole/etc-pihole/pihole-FTL.db --start EPOCH --end EPOCH
+  python3 - --db ... --nx-segments '[[client, start, end], ...]'
+                                        # NX ドメイン別件数（判断材料用）
   python3 - --db ... --selftest        # スキーマ解決＋実集計の疎通確認
   python3 - --db ... --schema          # 全テーブルとカラムを JSON で出す
 
@@ -13,6 +15,12 @@
   {"pairs":  [[client, domain, count, nx_count, first_ts, last_ts], ...],
    "hourly": [[client, hour_epoch, count, nx_count], ...],
    "client_info": {ip: {"name": DHCPホスト名など, "mac": MACアドレス}, ...}}
+
+出力 (--nx-segments): {"nx_domains": [[domain, nx_count], ...]（全件）,
+  "nx_total": 合計, "truncated": 上限で切り捨てたか}
+  segments は「この client のこの時間帯だけ」という帰属区間の列で、
+  呼び出し側（drift2alert）が検知時の帰属記録から作る。現在の
+  MAC/IP 対応で過去ログを引き直さないための形。
 
 FTL v6 (query_storage + domain_by_id / client_by_id) と
 v5 (queries テーブル) の両スキーマに対応する。テーブル・カラム・
@@ -254,6 +262,69 @@ def collect(db, start, end):
     return out
 
 
+# NX ドメイン別件数の返却上限。これを超えたら truncated を立てて
+# 上位だけ返し、呼び出し側は「不完全な集計」として扱う（distinct は
+# 下限値になる）。通常の 24h 窓で届く値ではない。
+NX_DOMAIN_CAP = 100000
+# 帰属区間の上限（argv 長とクエリ数の暴走防止）。privacy アドレスの
+# ローテーションが激しい端末でも 24h ならこの桁には届かない。
+NX_SEGMENT_CAP = 10000
+
+
+def nx_domains(db, segments):
+    """帰属区間 [client, start, end] の列について NX ドメイン別件数を全件返す。
+
+    上位 N 件だけを返すと、ノード間で合算したときの全体上位が
+    ずれる（各ノードで圏外のドメインが合算で上位に入り得る）ため、
+    ここでは全ドメインの件数を返し、上位抽出と distinct（和集合）は
+    呼び出し側が全体集計後に行う。
+    reply_type が無い DB では NX を測れないので例外にする（0 件と
+    「測れていない」を混同しない。呼び出し側は部分失敗として扱う）。
+    """
+    if not isinstance(segments, list) or len(segments) > NX_SEGMENT_CAP:
+        raise ValueError("invalid segments")
+    cleaned = []
+    for seg in segments:
+        if (not isinstance(seg, (list, tuple)) or len(seg) != 3
+                or not isinstance(seg[0], str) or not seg[0]
+                or len(seg[0]) > 64):
+            raise ValueError("invalid segment: %r" % (seg,))
+        start, end = int(seg[1]), int(seg[2])
+        if end <= start:
+            continue
+        cleaned.append((seg[0], start, end))
+    from_sql, domain_expr, client_expr, has_reply, _table = \
+        resolve_schema(db)
+    if not has_reply:
+        raise RuntimeError(
+            "no reply_type column: NXDOMAIN domains cannot be measured "
+            "on this node")
+    counts = {}
+    # 区間ごとにクエリを分けると区間数だけ FTL を走査する。OR 条件で
+    # 束ね、変数上限（古い SQLite で 999）に触れないよう分割する。
+    for i in range(0, len(cleaned), 100):
+        chunk = cleaned[i:i + 100]
+        conds = " OR ".join(
+            "(%s = ? AND q.timestamp >= ? AND q.timestamp < ?)"
+            % client_expr for _ in chunk)
+        sql = ("SELECT %s, COUNT(*) FROM %s "
+               "WHERE q.reply_type = %d AND (%s) GROUP BY 1"
+               % (domain_expr, from_sql, NXDOMAIN_REPLY_TYPE, conds))
+        params = []
+        for client, start, end in chunk:
+            params += [client, start, end]
+        for domain, count in db.execute(sql, params):
+            if isinstance(domain, str) and domain:
+                counts[domain] = counts.get(domain, 0) + int(count)
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    truncated = len(ordered) > NX_DOMAIN_CAP
+    return {
+        "nx_domains": [[d, c] for d, c in ordered[:NX_DOMAIN_CAP]],
+        "nx_total": sum(counts.values()),
+        "truncated": truncated,
+    }
+
+
 def dump_schema(db):
     return {t: columns(db, t) for t in sorted(table_names(db))}
 
@@ -291,6 +362,9 @@ def main():
     ap.add_argument("--end", type=int, default=0)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--schema", action="store_true")
+    ap.add_argument("--nx-segments", default=None,
+                    help="JSON list of [client, start, end] attribution "
+                         "segments; print NX domain counts for them")
     args = ap.parse_args()
 
     db = open_db(args.db)
@@ -299,6 +373,10 @@ def main():
             print(json.dumps(dump_schema(db), ensure_ascii=False))
         elif args.selftest:
             print(json.dumps(selftest(db), ensure_ascii=False))
+        elif args.nx_segments is not None:
+            print(json.dumps(
+                nx_domains(db, json.loads(args.nx_segments)),
+                ensure_ascii=False))
         else:
             print(json.dumps(collect(db, args.start, args.end)))
     finally:
