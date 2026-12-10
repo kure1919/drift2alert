@@ -41,7 +41,9 @@
                         正常な端末向け。他の検知（NX / 夜間）は効いたまま。
        activeban        activeban への橋渡し設定（任意・既定は無効）。
                         enabled / ssh_host / ssh_key / report_kinds
-                        （既定 ["NX_SPIKE"]）/ ttl_seconds / canary。
+                        （既定 ["NX_SPIKE"]）/ ttl_seconds / canary /
+                        nx_evidence_timeout_seconds（NX 判断材料の
+                        追加クエリの上限秒、既定 15）。
                         drift2alert は読み取り専用のまま、危険シグナルと
                         カナリアだけを SSH 越しに report する。
        intel            脅威インテル突き合わせ（任意・既定は無効）。
@@ -88,7 +90,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
@@ -335,6 +337,11 @@ def _activeban_config(ab):
         "ttl_seconds": int(ab.get("ttl_seconds", 21600)),
         "canary": bool(ab.get("canary", True)),
         "canary_ttl_seconds": int(ab.get("canary_ttl_seconds", 300)),
+        # NX_SPIKE の判断材料（top_nx_domains 等）を検知時に FTL へ
+        # 追加クエリする際のノード単位タイムアウト秒。失敗しても
+        # REPORT 自体は既存 evidence で送る（BAN 発火を妨げない）。
+        "nx_evidence_timeout_seconds": max(
+            1, int(ab.get("nx_evidence_timeout_seconds", 15))),
     }
 
 
@@ -362,6 +369,35 @@ def collect(node, start, end):
         raise RuntimeError(
             "collect failed on %s: %s" % (node, p.stderr.decode("utf-8", "replace")[:500])
         )
+    return json.loads(p.stdout.decode("utf-8"))
+
+
+def collect_nx(node, segments, timeout):
+    """ssh 経由でノード上の FTL DB に NX ドメイン別件数を問い合わせる。
+
+    segments は帰属区間 [[client, start, end], ...]（検知時の帰属記録
+    由来）。通常収集と違い短いタイムアウトを必須とし、失敗は例外に
+    して呼び出し側が部分失敗として扱う。
+    """
+    remote = [
+        "python3", "-",
+        "--db", CONFIG["ftl_db"],
+        "--nx-segments", json.dumps(segments),
+    ]
+    if CONFIG["use_sudo"]:
+        remote = ["sudo", "-n"] + remote
+    cmd = [
+        "ssh", "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=%d" % max(1, min(10, int(timeout))),
+        "%s@%s" % (CONFIG["ssh_user"], node),
+    ] + remote
+    with open(COLLECTOR, "rb") as f:
+        src = f.read()
+    p = subprocess.run(cmd, input=src, capture_output=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(
+            "nx collect failed on %s: %s"
+            % (node, p.stderr.decode("utf-8", "replace")[:500]))
     return json.loads(p.stdout.decode("utf-8"))
 
 
@@ -1831,12 +1867,199 @@ def _recent_nx(conn, identity, now):
     }
 
 
+def _nx_attribution_segments(conn, identity, start, end):
+    """検知窓 [start, end) で identity に帰属した (client, hour) を区間化する。
+
+    NX_SPIKE 検知（check_nx_spike / _series_sums）が数えたのは
+    start <= hour < end の時間バケットで、その帰属は
+    _id_hourly_series と同じ規則で決まる:
+      - lease-feed 有効時: id_hourly の確定記録だけ
+      - 無効時: hourly の各行を id_hourly の確定帰属、無ければ
+        _identity_at で読み替えたもの
+    ここでも同じ規則で (client, hour) を拾い、バケットと検知窓の
+    交わりを [client, seg_start, seg_end] 区間として返す。現在の
+    MAC/IP 対応で過去ログを引き直すことはしない（IP 再割当で
+    別端末のクエリが混入するため）。同一 client の連続区間は併合する。
+    """
+    pairs = []  # (client, hour)
+    if CONFIG["lease_feed"]["enabled"]:
+        pairs = conn.execute(
+            "SELECT client, hour FROM id_hourly "
+            "WHERE identity = ? AND hour >= ? AND hour < ?",
+            (identity, start, end)).fetchall()
+    else:
+        fixed = {}
+        try:
+            for client, hour, ident in conn.execute(
+                    "SELECT client, hour, identity FROM id_hourly "
+                    "WHERE hour >= ? AND hour < ?", (start, end)):
+                fixed[(client, hour)] = ident
+        except Exception:
+            fixed = {}
+        cache = {}
+        for client, hour in conn.execute(
+                "SELECT client, hour FROM hourly "
+                "WHERE hour >= ? AND hour < ?", (start, end)):
+            ident = fixed.get((client, hour))
+            if ident is None:
+                ident = cache.get((client, hour))
+                if ident is None:
+                    ident = _identity_at(conn, client, hour)
+                    cache[(client, hour)] = ident
+            if ident == identity:
+                pairs.append((client, hour))
+    per_client = {}
+    for client, hour in pairs:
+        seg = (max(hour, start), min(hour + HOUR, end))
+        if seg[1] > seg[0]:
+            per_client.setdefault(client, []).append(seg)
+    segments = []
+    for client in sorted(per_client):
+        merged = []
+        for seg_start, seg_end in sorted(per_client[client]):
+            if merged and seg_start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], seg_end)
+            else:
+                merged.append([seg_start, seg_end])
+        segments.extend([client, s, e] for s, e in merged)
+    return segments
+
+
+def _aggregate_nx_results(results):
+    """ノード別 NX ドメイン件数を全体集計する。
+
+    results は成功したノードの応答 dict の列（nx_domains は全件）。
+    distinct はドメイン集合の和集合（ノード別 distinct の合算では
+    ない）、top は全体集計後の上位10件（各ノード上位10件の合算では
+    ない）。同数はドメイン名順で決定的にする。
+    """
+    counts = {}
+    truncated = False
+    for data in results:
+        if not isinstance(data, dict):
+            raise ValueError("nx collect response is not an object")
+        truncated = truncated or bool(data.get("truncated"))
+        for domain, count in data.get("nx_domains") or []:
+            if isinstance(domain, str) and domain:
+                try:
+                    counts[domain] = counts.get(domain, 0) + int(count)
+                except (TypeError, ValueError):
+                    continue
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    return {
+        "top_nx_domains": [{"domain": d, "nx": c} for d, c in top],
+        "nx_distinct_domains": len(counts),
+        "_truncated": truncated,
+    }
+
+
+def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
+                      timeout=None):
+    """NX_SPIKE の判断材料を検知時 FTL 追加クエリで取得し recent へ足す分を返す。
+
+    検知と同じ窓（直近24h: [now-DAY, now)）・同じ帰属条件
+    （_nx_attribution_segments）で各ノードへ問い合わせる。例外は
+    投げない: 追加クエリの失敗で REPORT（＝BAN 発火）を妨げない。
+    一部ノードだけ成功した場合はその分で集計し、取得状況を
+    nx_query に観測事実として残す（不完全な集計を完全と偽らない）。
+    全滅・帰属区間なし・ノード未設定の場合は top_nx_domains /
+    nx_distinct_domains を付けない（空リストで「材料あり」に
+    見せない。材料不足として検証側が keep に倒れる形を保つ）。
+    """
+    start, end = now - DAY, now
+    if timeout is None:
+        timeout = CONFIG["activeban"].get("nx_evidence_timeout_seconds", 15)
+    timeout = max(0.1, float(timeout))
+    status = {
+        "query_complete": False,
+        "nodes_queried": 0,
+        "nodes_succeeded": 0,
+        "window_start": start,
+        "window_end": end,
+        "attributed_clients": 0,
+        "segments": 0,
+        "truncated": False,
+    }
+    try:
+        segments = _nx_attribution_segments(conn, identity, start, end)
+    except Exception as e:
+        print("nx evidence: attribution lookup failed (%s); "
+              "reporting without NX domains" % e, file=sys.stderr)
+        return {"nx_query": status}
+    status["attributed_clients"] = len({s[0] for s in segments})
+    status["segments"] = len(segments)
+    if nodes is None:
+        nodes = list(CONFIG["nodes"])
+    if not segments or not nodes:
+        return {"nx_query": status}
+    if fetch is None:
+        def fetch(node, segs):
+            return collect_nx(node, segs, timeout)
+    status["nodes_queried"] = len(nodes)
+    results = []
+    # ノード障害で検知処理全体を止めない: 並行に問い合わせ、全体の
+    # 待ちも timeout で打ち切る（collect_nx 側の subprocess timeout
+    # が実処理の上限、こちらの wait は応答が返らない fetch への保険）。
+    ex = ThreadPoolExecutor(max_workers=max(1, len(nodes)))
+    try:
+        futures = {ex.submit(fetch, node, segments): node
+                   for node in nodes}
+        done, pending = _futures_wait(list(futures), timeout=timeout)
+        for fut in done:
+            try:
+                data = fut.result()
+                if not isinstance(data, dict) \
+                        or not isinstance(data.get("nx_domains"), list):
+                    raise ValueError("malformed nx collect response")
+                results.append(data)
+            except Exception as e:
+                print("nx evidence: query failed on %s (%s); "
+                      "continuing with partial evidence"
+                      % (futures[fut], e), file=sys.stderr)
+        for fut in pending:
+            print("nx evidence: query timed out on %s after %gs; "
+                  "continuing with partial evidence"
+                  % (futures[fut], timeout), file=sys.stderr)
+    finally:
+        ex.shutdown(wait=False)
+    status["nodes_succeeded"] = len(results)
+    if not results:
+        return {"nx_query": status}
+    try:
+        agg = _aggregate_nx_results(results)
+    except Exception as e:
+        print("nx evidence: aggregation failed (%s); "
+              "reporting without NX domains" % e, file=sys.stderr)
+        status["nodes_succeeded"] = 0
+        return {"nx_query": status}
+    status["truncated"] = agg.pop("_truncated")
+    status["query_complete"] = (
+        status["nodes_succeeded"] == status["nodes_queried"]
+        and not status["truncated"])
+    agg["nx_query"] = status
+    return agg
+
+
 def build_activeban_event(conn, identity, kind, now):
     """検知結果を activeban の report イベント（JSON dict）に変換する。"""
     device = _device_for_identity(conn, identity)
     baseline = _baseline_summary(conn, identity, now)
     if kind == "NX_SPIKE":
         recent = _recent_nx(conn, identity, now)
+        # 判断材料（top_nx_domains / nx_distinct_domains）は検知時の
+        # FTL 追加クエリで取る（pairs にはドメイン別 NX 内訳が無い）。
+        # 取得失敗でも既存 evidence で REPORT する: BAN 発火を
+        # 追加クエリの成否に依存させない。
+        try:
+            recent.update(fetch_nx_evidence(conn, identity, now))
+        except Exception as e:
+            print("nx evidence: unexpected failure (%s); "
+                  "reporting without NX domains" % e, file=sys.stderr)
+            recent["nx_query"] = {"query_complete": False,
+                                  "nodes_queried": 0,
+                                  "nodes_succeeded": 0,
+                                  "window_start": now - DAY,
+                                  "window_end": now}
         reason = ("NXDOMAIN spike: %d NX of %d queries in 24h (%.0f%%, "
                   "baseline %.0f%%)"
                   % (recent["counts"]["nx"], recent["counts"]["queries"],

@@ -60,7 +60,17 @@ bridge is enabled, only `NX_SPIKE` is reported by default, and the
 report carries the evidence a review needs: a counted `recent` block
 (24 h query/NX counts, ratios, new destinations) and a `baseline`
 block (30-day median volume, NX rate, established top domains)
-computed from the same state the detection used.
+computed from the same state the detection used. For `NX_SPIKE` the
+recent block also carries `top_nx_domains` and `nx_distinct_domains`
+(the character of the NX burst — OS resolver noise vs DGA-shaped
+labels), fetched at detection time by an extra read-only FTL query to
+each node over the same 24 h window and the same device attribution
+the detection used (recorded client/hour segments, never today's
+MAC/IP table applied to old logs). That query has a short timeout
+(`activeban.nx_evidence_timeout_seconds`, default 15) and its failure
+never blocks the report: a partial result is marked as such in
+`recent.nx_query` (`query_complete`, `nodes_queried`,
+`nodes_succeeded`), and a total failure simply omits the domain list.
 
 Notifications go to Nextcloud Talk (or stdout when unconfigured).
 Domains in notifications are defanged (`example[.]com`) so chat
@@ -229,6 +239,9 @@ The probe's design and the receiving side are specified in §7
 - `fastlane.py` — the 5-minute tripwire lane (canary + NX bursts)
 - `pihole_collect.py` — the on-node collector (read-only FTL queries)
 - `intel_fetch.py` — daily threat-intel list refresh with sanity gates
+- `prompts/activeban-verify-drift2alert.md` — the detector-specific
+  LLM verification rules for drift2alert/fastlane reports, deployed
+  to the activeban host (see step 7 below)
 - `tests/` — the test suite (run each `tests/test_*.py` directly)
 - `dns_audit.py` — a one-shot full-history audit: cross-checks the
   whole FTL retention window (e.g. 91 days) against threat-intel and
@@ -281,6 +294,24 @@ the rest is the same either way.
    and deploy the receiver there. Start with the canary: query
    `canary.activeban.invalid` from a test device and watch the full
    loop fire. drift2alert works exactly the same with this left off.
+
+   Also deploy the detector-specific verification prompt,
+   `prompts/activeban-verify-drift2alert.md` from this repo, to the
+   activeban host (e.g. `/etc/activeban/prompts/`), owned by root /
+   the administrator and **writable only by the administrator** — the
+   prompt is part of the judgement rules, so neither the detector nor
+   the report path may be able to modify it, and a report must never
+   be able to select or alter its own prompt. On the activeban side,
+   the LLM configuration's `detector_prompts` must map this detector
+   to that file, and the policy's `detectors` registration must agree
+   with it (same detector id, resolved from the authenticated report
+   sender — if the main lane and fastlane report under the same UID
+   they are one detector and share this one prompt file; under
+   separate UIDs, register both ids against the same file). Without
+   that mapping activeban holds automatic LLM release for these
+   reports (the ban stands until TTL or a human releases it), so
+   deploy the prompt and the mapping together with, or before,
+   enabling the bridge.
 
 Thresholds are constants at the top of `drift2alert.py`, with comments
 explaining how each was chosen. Device identity, alert suppression
