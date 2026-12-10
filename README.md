@@ -66,11 +66,18 @@ recent block also carries `top_nx_domains` and `nx_distinct_domains`
 labels), fetched at detection time by an extra read-only FTL query to
 each node over the same 24 h window and the same device attribution
 the detection used (recorded client/hour segments, never today's
-MAC/IP table applied to old logs). That query has a short timeout
-(`activeban.nx_evidence_timeout_seconds`, default 15) and its failure
-never blocks the report: a partial result is marked as such in
+MAC/IP table applied to old logs). That query has a short per-device
+timeout (`activeban.nx_evidence_timeout_seconds`, default 15) and an
+overall budget per detection run
+(`activeban.nx_evidence_total_timeout_seconds`, default 60), and its
+failure never blocks the report: a partial result is marked as such in
 `recent.nx_query` (`query_complete`, `nodes_queried`,
-`nodes_succeeded`), and a total failure simply omits the domain list.
+`nodes_succeeded`, `budget_exhausted`), and a total failure simply
+omits the domain list. `nx_query` also records aggregation
+consistency separately from retrieval success (`detection_nx`,
+`nx_total`, `nx_count_delta`, `nx_count_match`): even when every
+node answers, a total that disagrees with the detection count is
+marked `nx_count_match: false` instead of passing as complete.
 
 Notifications go to Nextcloud Talk (or stdout when unconfigured).
 Domains in notifications are defanged (`example[.]com`) so chat
