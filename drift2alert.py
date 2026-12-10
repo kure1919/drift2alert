@@ -1264,7 +1264,13 @@ def _domain_ignored(domain):
     素の文字列は完全一致にマッチする。ホスト名の一部がローテーションする
     インフラ（Delivery Optimization 等）を族ごと外すためのもの。
     NEW_PAIR にだけ効く（NX_SPIKE / NIGHT には効かない）。
+    PTR 逆引き（in-addr.arpa / ip6.arpa）は常時除外する: 逆引き先は
+    相手 IP ごとに新規化し、cast 探索等で構造的に増えるため、
+    新規宛先としての信号価値がない（fastlane の NX 除外と同趣旨）。
     """
+    d = domain.rstrip(".").lower()
+    if d.endswith(".in-addr.arpa") or d.endswith(".ip6.arpa"):
+        return True
     for pat in CONFIG["ignore_domain_patterns"]:
         if pat.startswith("*."):
             suffix = pat[2:]
