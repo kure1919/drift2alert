@@ -1,11 +1,12 @@
 {
  "_comment": "drift2alert configuration. Place at ~/.config/drift2alert/config.json (or set DRIFT2ALERT_CONFIG). Nextcloud credentials do NOT belong here; see nextcloud-config.example.json.",
  "activeban": {
-  "_comment": "Optional bridge to activeban. Only dangerous signals (report_kinds) and the canary probe are reported; NEW_PAIR / NEW_CLIENT are discovery signals and are never reported. ssh_host is the activeban host's forced-command account. nx_evidence_timeout_seconds bounds the extra FTL query that fetches top NX domains for an NX_SPIKE report (default 15); its failure never blocks the report.",
+  "_comment": "Optional bridge to activeban. Only dangerous signals (report_kinds) and the canary probe are reported; NEW_PAIR / NEW_CLIENT are discovery signals and are never reported. ssh_host is the activeban host's forced-command account. nx_evidence_timeout_seconds bounds the extra FTL query that fetches top NX domains for an NX_SPIKE report per device (default 15) and nx_evidence_total_timeout_seconds bounds it across one whole detection run (default 60); its failure or budget exhaustion never blocks the report.",
   "canary": true,
   "canary_ttl_seconds": 300,
   "enabled": false,
   "nx_evidence_timeout_seconds": 15,
+  "nx_evidence_total_timeout_seconds": 60,
   "report_kinds": [
    "NX_SPIKE"
   ],

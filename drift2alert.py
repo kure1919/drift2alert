@@ -43,7 +43,10 @@
                         enabled / ssh_host / ssh_key / report_kinds
                         （既定 ["NX_SPIKE"]）/ ttl_seconds / canary /
                         nx_evidence_timeout_seconds（NX 判断材料の
-                        追加クエリの上限秒、既定 15）。
+                        追加クエリの端末ごとの上限秒、既定 15）/
+                        nx_evidence_total_timeout_seconds（同追加
+                        クエリの一回の検知処理全体での上限秒、既定 60。
+                        予算切れの端末は従来 evidence で report する）。
                         drift2alert は読み取り専用のまま、危険シグナルと
                         カナリアだけを SSH 越しに report する。
        intel            脅威インテル突き合わせ（任意・既定は無効）。
@@ -83,6 +86,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -342,6 +346,13 @@ def _activeban_config(ab):
         # REPORT 自体は既存 evidence で送る（BAN 発火を妨げない）。
         "nx_evidence_timeout_seconds": max(
             1, int(ab.get("nx_evidence_timeout_seconds", 15))),
+        # 上記追加クエリの一回の検知処理（queue_bridge_events 1回）
+        # 全体での上限秒（R39）。端末ごとに直列に待つと、多数端末・
+        # 全ノード障害時に端末数×端末ごと上限まで検知処理が伸びる。
+        # 予算切れの端末は追加材料なしの従来 evidence で REPORT する
+        # （REPORT 自体は落とさない）。
+        "nx_evidence_total_timeout_seconds": max(
+            1, int(ab.get("nx_evidence_total_timeout_seconds", 60))),
     }
 
 
@@ -349,6 +360,25 @@ CONFIG = _load_config()
 
 
 # ---------------------------------------------------------------- 収集
+def _ssh_collector_cmd(node, remote, connect_timeout):
+    """collector を ssh で実行するコマンド列を作る。
+
+    OpenSSH はホスト名より後ろの引数を空白で連結してリモートへ送り、
+    リモートシェルがそれを再解釈する。remote をそのまま argv に並べる
+    と、空白・引用符を含む引数（--nx-segments の JSON、空白入りの
+    DB パス等）がそこで分割・破損する（R31）。リモートコマンド全体を
+    shlex.join で1つの引用済み文字列にして渡し、リモートシェルの
+    解釈後に元の argv がそのまま復元される形にする。collector 本体は
+    従来どおり stdin で流し込む。
+    """
+    return [
+        "ssh", "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=%d" % connect_timeout,
+        "%s@%s" % (CONFIG["ssh_user"], node),
+        shlex.join(remote),
+    ]
+
+
 def collect(node, start, end):
     """ssh 経由でノード上の FTL DB を集計し、dict で返す。失敗時は例外。"""
     remote = [
@@ -358,10 +388,7 @@ def collect(node, start, end):
     ]
     if CONFIG["use_sudo"]:
         remote = ["sudo", "-n"] + remote
-    cmd = [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "%s@%s" % (CONFIG["ssh_user"], node),
-    ] + remote
+    cmd = _ssh_collector_cmd(node, remote, 10)
     with open(COLLECTOR, "rb") as f:
         src = f.read()
     p = subprocess.run(cmd, input=src, capture_output=True, timeout=900)
@@ -386,11 +413,8 @@ def collect_nx(node, segments, timeout):
     ]
     if CONFIG["use_sudo"]:
         remote = ["sudo", "-n"] + remote
-    cmd = [
-        "ssh", "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=%d" % max(1, min(10, int(timeout))),
-        "%s@%s" % (CONFIG["ssh_user"], node),
-    ] + remote
+    cmd = _ssh_collector_cmd(
+        node, remote, max(1, min(10, int(timeout))))
     with open(COLLECTOR, "rb") as f:
         src = f.read()
     p = subprocess.run(cmd, input=src, capture_output=True, timeout=timeout)
@@ -1867,8 +1891,16 @@ def _recent_nx(conn, identity, now):
     }
 
 
-def _nx_attribution_segments(conn, identity, start, end):
-    """検知窓 [start, end) で identity に帰属した (client, hour) を区間化する。
+def _nx_attribution(conn, identity, start, end):
+    """検知窓 [start, end) の帰属区間と、比較可能な検知時 NX 件数を返す。
+
+    戻り値: (segments, detection_nx)。segments は
+    [client, seg_start, seg_end] の列、detection_nx はその区間を
+    作ったのと同じ (client, hour) 行の nx 合計（R38）。追加クエリの
+    集計 nx_total と同じ時間窓・同じ帰属・同じ重複除外（(client,
+    hour) 単位で一意化し、区間は client ごとに併合して重なりを
+    無くす）で比較できるのはこの値で、recent.counts.nx と一致する
+    のが通常だが、比較の根拠は区間を作った行そのものに置く。
 
     NX_SPIKE 検知（check_nx_spike / _series_sums）が数えたのは
     start <= hour < end の時間バケットで、その帰属は
@@ -1877,16 +1909,16 @@ def _nx_attribution_segments(conn, identity, start, end):
       - 無効時: hourly の各行を id_hourly の確定帰属、無ければ
         _identity_at で読み替えたもの
     ここでも同じ規則で (client, hour) を拾い、バケットと検知窓の
-    交わりを [client, seg_start, seg_end] 区間として返す。現在の
-    MAC/IP 対応で過去ログを引き直すことはしない（IP 再割当で
-    別端末のクエリが混入するため）。同一 client の連続区間は併合する。
+    交わりを区間とする。現在の MAC/IP 対応で過去ログを引き直す
+    ことはしない（IP 再割当で別端末のクエリが混入するため）。
     """
-    pairs = []  # (client, hour)
+    rows = {}  # (client, hour) -> nx（重複行があっても二重に数えない）
     if CONFIG["lease_feed"]["enabled"]:
-        pairs = conn.execute(
-            "SELECT client, hour FROM id_hourly "
-            "WHERE identity = ? AND hour >= ? AND hour < ?",
-            (identity, start, end)).fetchall()
+        for client, hour, nx in conn.execute(
+                "SELECT client, hour, nx FROM id_hourly "
+                "WHERE identity = ? AND hour >= ? AND hour < ?",
+                (identity, start, end)):
+            rows.setdefault((client, hour), int(nx or 0))
     else:
         fixed = {}
         try:
@@ -1897,8 +1929,8 @@ def _nx_attribution_segments(conn, identity, start, end):
         except Exception:
             fixed = {}
         cache = {}
-        for client, hour in conn.execute(
-                "SELECT client, hour FROM hourly "
+        for client, hour, nx in conn.execute(
+                "SELECT client, hour, nx FROM hourly "
                 "WHERE hour >= ? AND hour < ?", (start, end)):
             ident = fixed.get((client, hour))
             if ident is None:
@@ -1907,12 +1939,14 @@ def _nx_attribution_segments(conn, identity, start, end):
                     ident = _identity_at(conn, client, hour)
                     cache[(client, hour)] = ident
             if ident == identity:
-                pairs.append((client, hour))
+                rows.setdefault((client, hour), int(nx or 0))
     per_client = {}
-    for client, hour in pairs:
+    detection_nx = 0
+    for (client, hour), nx in rows.items():
         seg = (max(hour, start), min(hour + HOUR, end))
         if seg[1] > seg[0]:
             per_client.setdefault(client, []).append(seg)
+            detection_nx += nx
     segments = []
     for client in sorted(per_client):
         merged = []
@@ -1922,7 +1956,12 @@ def _nx_attribution_segments(conn, identity, start, end):
             else:
                 merged.append([seg_start, seg_end])
         segments.extend([client, s, e] for s, e in merged)
-    return segments
+    return segments, detection_nx
+
+
+def _nx_attribution_segments(conn, identity, start, end):
+    """_nx_attribution の区間だけを返す（従来の呼び出し形）。"""
+    return _nx_attribution(conn, identity, start, end)[0]
 
 
 def _aggregate_nx_results(results):
@@ -1932,39 +1971,69 @@ def _aggregate_nx_results(results):
     distinct はドメイン集合の和集合（ノード別 distinct の合算では
     ない）、top は全体集計後の上位10件（各ノード上位10件の合算では
     ない）。同数はドメイン名順で決定的にする。
+    _nx_total は応答したノード分の NX 合計（R38 の比較用）。collector
+    の nx_total は truncated 時も切り捨て前の合計なので、妥当な値が
+    あればそれを使い、無ければ nx_domains の合計で代用する。
     """
     counts = {}
     truncated = False
+    nx_total = 0
     for data in results:
         if not isinstance(data, dict):
             raise ValueError("nx collect response is not an object")
         truncated = truncated or bool(data.get("truncated"))
+        listed = 0
         for domain, count in data.get("nx_domains") or []:
             if isinstance(domain, str) and domain:
                 try:
                     counts[domain] = counts.get(domain, 0) + int(count)
+                    listed += int(count)
                 except (TypeError, ValueError):
                     continue
+        node_total = data.get("nx_total")
+        if isinstance(node_total, bool) \
+                or not isinstance(node_total, int) \
+                or node_total < listed:
+            node_total = listed
+        nx_total += node_total
     top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     return {
         "top_nx_domains": [{"domain": d, "nx": c} for d, c in top],
         "nx_distinct_domains": len(counts),
         "_truncated": truncated,
+        "_nx_total": nx_total,
     }
 
 
 def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
-                      timeout=None):
+                      timeout=None, deadline=None):
     """NX_SPIKE の判断材料を検知時 FTL 追加クエリで取得し recent へ足す分を返す。
 
     検知と同じ窓（直近24h: [now-DAY, now)）・同じ帰属条件
-    （_nx_attribution_segments）で各ノードへ問い合わせる。例外は
+    （_nx_attribution）で各ノードへ問い合わせる。例外は
     投げない: 追加クエリの失敗で REPORT（＝BAN 発火）を妨げない。
     一部ノードだけ成功した場合はその分で集計し、取得状況を
     nx_query に観測事実として残す（不完全な集計を完全と偽らない）。
     全滅・帰属区間なし・ノード未設定の場合は top_nx_domains /
     nx_distinct_domains を付けない（空リストで「材料あり」に
     見せない。材料不足として検証側が keep に倒れる形を保つ）。
+
+    nx_query の取得成功と集計整合は別物として記録する（R38）:
+      query_complete  全ノードが応答し truncated でない（取得の完全性）
+      detection_nx    区間を作った行の NX 合計（比較可能な検知時件数）
+      nx_total        応答したノード分の追加集計 NX 合計（無応答時は null）
+      nx_count_delta  nx_total - detection_nx（比較不能時は null）
+      nx_count_match  query_complete 時のみ true/false、それ以外は
+                      null（部分集計の一致を完全一致と偽らない）
+    全ノード応答成功でも件数が食い違うことはある（収集後の FTL
+    変化・保持期限切れ・ドメイン空の NX 等）。その場合も
+    query_complete は true のまま、nx_count_match=false で明示する。
+
+    deadline は time.monotonic() 基準の全体予算の期限（R39）。
+    期限を過ぎていれば問い合わせ自体を行わず、budget_exhausted=true
+    の nx_query だけを返す（呼び出し側は従来 evidence で REPORT
+    する）。期限までの残りが端末ごと timeout より短ければ、待ちも
+    collect_nx へ渡す timeout も残り時間で切り詰める。
     """
     start, end = now - DAY, now
     if timeout is None:
@@ -1979,32 +2048,49 @@ def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
         "attributed_clients": 0,
         "segments": 0,
         "truncated": False,
+        "detection_nx": None,
+        "nx_total": None,
+        "nx_count_delta": None,
+        "nx_count_match": None,
+        "budget_exhausted": False,
     }
+    if deadline is not None and time.monotonic() >= deadline:
+        status["budget_exhausted"] = True
+        return {"nx_query": status}
     try:
-        segments = _nx_attribution_segments(conn, identity, start, end)
+        segments, detection_nx = _nx_attribution(
+            conn, identity, start, end)
     except Exception as e:
         print("nx evidence: attribution lookup failed (%s); "
               "reporting without NX domains" % e, file=sys.stderr)
         return {"nx_query": status}
+    status["detection_nx"] = detection_nx
     status["attributed_clients"] = len({s[0] for s in segments})
     status["segments"] = len(segments)
     if nodes is None:
         nodes = list(CONFIG["nodes"])
     if not segments or not nodes:
         return {"nx_query": status}
+    effective = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status["budget_exhausted"] = True
+            return {"nx_query": status}
+        effective = min(timeout, remaining)
     if fetch is None:
         def fetch(node, segs):
-            return collect_nx(node, segs, timeout)
+            return collect_nx(node, segs, effective)
     status["nodes_queried"] = len(nodes)
     results = []
     # ノード障害で検知処理全体を止めない: 並行に問い合わせ、全体の
-    # 待ちも timeout で打ち切る（collect_nx 側の subprocess timeout
+    # 待ちも effective で打ち切る（collect_nx 側の subprocess timeout
     # が実処理の上限、こちらの wait は応答が返らない fetch への保険）。
     ex = ThreadPoolExecutor(max_workers=max(1, len(nodes)))
     try:
         futures = {ex.submit(fetch, node, segments): node
                    for node in nodes}
-        done, pending = _futures_wait(list(futures), timeout=timeout)
+        done, pending = _futures_wait(list(futures), timeout=effective)
         for fut in done:
             try:
                 data = fut.result()
@@ -2016,10 +2102,13 @@ def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
                 print("nx evidence: query failed on %s (%s); "
                       "continuing with partial evidence"
                       % (futures[fut], e), file=sys.stderr)
+        if pending and effective < timeout:
+            # 端末ごと上限ではなく全体予算で待ちを切った。
+            status["budget_exhausted"] = True
         for fut in pending:
             print("nx evidence: query timed out on %s after %gs; "
                   "continuing with partial evidence"
-                  % (futures[fut], timeout), file=sys.stderr)
+                  % (futures[fut], effective), file=sys.stderr)
     finally:
         ex.shutdown(wait=False)
     status["nodes_succeeded"] = len(results)
@@ -2033,15 +2122,24 @@ def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
         status["nodes_succeeded"] = 0
         return {"nx_query": status}
     status["truncated"] = agg.pop("_truncated")
+    status["nx_total"] = agg.pop("_nx_total")
+    status["nx_count_delta"] = status["nx_total"] - detection_nx
     status["query_complete"] = (
         status["nodes_succeeded"] == status["nodes_queried"]
         and not status["truncated"])
+    if status["query_complete"]:
+        status["nx_count_match"] = (
+            status["nx_total"] == detection_nx)
     agg["nx_query"] = status
     return agg
 
 
-def build_activeban_event(conn, identity, kind, now):
-    """検知結果を activeban の report イベント（JSON dict）に変換する。"""
+def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
+    """検知結果を activeban の report イベント（JSON dict）に変換する。
+
+    nx_deadline は NX 追加クエリ全体予算の期限（R39、monotonic 基準）。
+    予算切れでもイベント自体は従来 evidence で必ず組み立てる。
+    """
     device = _device_for_identity(conn, identity)
     baseline = _baseline_summary(conn, identity, now)
     if kind == "NX_SPIKE":
@@ -2051,7 +2149,8 @@ def build_activeban_event(conn, identity, kind, now):
         # 取得失敗でも既存 evidence で REPORT する: BAN 発火を
         # 追加クエリの成否に依存させない。
         try:
-            recent.update(fetch_nx_evidence(conn, identity, now))
+            recent.update(fetch_nx_evidence(
+                conn, identity, now, deadline=nx_deadline))
         except Exception as e:
             print("nx evidence: unexpected failure (%s); "
                   "reporting without NX domains" % e, file=sys.stderr)
@@ -2059,7 +2158,12 @@ def build_activeban_event(conn, identity, kind, now):
                                   "nodes_queried": 0,
                                   "nodes_succeeded": 0,
                                   "window_start": now - DAY,
-                                  "window_end": now}
+                                  "window_end": now,
+                                  "detection_nx": None,
+                                  "nx_total": None,
+                                  "nx_count_delta": None,
+                                  "nx_count_match": None,
+                                  "budget_exhausted": False}
         reason = ("NXDOMAIN spike: %d NX of %d queries in 24h (%.0f%%, "
                   "baseline %.0f%%)"
                   % (recent["counts"]["nx"], recent["counts"]["queries"],
@@ -2198,7 +2302,8 @@ def send_activeban(event):
     return json.loads(r.stdout)
 
 
-def queue_bridge_events(conn, findings, now):
+def queue_bridge_events(conn, findings, now,
+                        nx_total_timeout_seconds=None):
     """危険シグナルとカナリアを bridge_outbox に積む（state と同一トランザクション）。
 
     送信そのものは commit 後の flush_bridge_outbox が担う。検知の記録と
@@ -2206,10 +2311,22 @@ def queue_bridge_events(conn, findings, now):
     Talk 通知の成否や送信の一時失敗でイベントが消えたり、記録だけが
     進んで二度と送られない、という事故を構造的に無くす。
     戻り値は積んだ件数。
+
+    NX 追加クエリにはこの1回の検知処理全体での時間予算がある
+    （R39: activeban.nx_evidence_total_timeout_seconds、既定60秒）。
+    端末ごとの上限だけでは、多数端末・全ノード障害時に待ちが端末数に
+    比例して積み上がる。予算は最初の NX_SPIKE イベント組み立て時に
+    起算し、予算切れの端末は追加材料なしの従来 evidence で REPORT
+    する（REPORT 自体は落とさない）。新しい常駐 worker は持たない。
     """
     cfg = CONFIG["activeban"]
     if not cfg["enabled"]:
         return 0
+    if nx_total_timeout_seconds is None:
+        nx_total_timeout_seconds = cfg.get(
+            "nx_evidence_total_timeout_seconds", 60)
+    nx_budget = max(0.0, float(nx_total_timeout_seconds))
+    nx_deadline = None
     queued = 0
     for identity, kind, _akeys, _text in findings:
         if identity.startswith("unresolved:"):
@@ -2218,7 +2335,10 @@ def queue_bridge_events(conn, findings, now):
             continue
         if kind not in cfg["report_kinds"]:
             continue
-        event = build_activeban_event(conn, identity, kind, now)
+        if kind == "NX_SPIKE" and nx_deadline is None:
+            nx_deadline = time.monotonic() + nx_budget
+        event = build_activeban_event(
+            conn, identity, kind, now, nx_deadline=nx_deadline)
         if event is None:
             continue
         conn.execute(

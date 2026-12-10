@@ -34,14 +34,32 @@ only.
   10 entries. `recent.nx_distinct_domains` is the number of distinct
   NX domains in the whole window, including those not listed.
 - `recent.nx_query` (main lane NX reports): how the NX domain list was
-  obtained. `query_complete: true` means every Pi-hole node answered
-  and nothing was truncated, so `top_nx_domains` and
-  `nx_distinct_domains` describe the whole window. If
-  `query_complete` is false, the list is partial (some nodes did not
-  answer, or the result was truncated): the listed domains and counts
-  are a lower bound, and domains missing from the list may simply not
-  have been collected. If `top_nx_domains` is absent entirely, the
-  report carries no NX character evidence at all.
+  obtained, and whether it is consistent with the detection count.
+  Retrieval success and aggregation consistency are separate facts:
+  `query_complete: true` means only that every Pi-hole node answered
+  and nothing was truncated. `detection_nx` is the NX count the
+  detection itself counted over the same window and the same device
+  attribution segments; `nx_total` is the aggregated NX total from
+  the answering nodes (null if none answered); `nx_count_delta` is
+  `nx_total - detection_nx`; `nx_count_match` is true/false only
+  when `query_complete` is true, and null otherwise (consistency
+  unknown). Treat `top_nx_domains` and `nx_distinct_domains` as
+  describing the whole window only when `query_complete` is true
+  AND `nx_count_match` is true. If `query_complete` is true but
+  `nx_count_match` is false, retrieval succeeded yet the aggregated
+  total disagrees with the detection count: the material is
+  incomplete or inconsistent (NX queries may be missing from, or
+  extra in, the list), so do not treat it as complete evidence and
+  do not read the absence of a pattern in it as evidence that the
+  pattern is not there. If `query_complete` is false or
+  `nx_count_match` is null, the list is partial or unverified for
+  the same reason: the listed domains and counts are a lower bound,
+  and domains missing from the list may simply not have been
+  collected. `budget_exhausted: true` means the overall time budget
+  for the extra NX query ran out, so the report may carry a partial
+  list or no list at all; that is insufficient material, never
+  evidence of benign behaviour. If `top_nx_domains` is absent
+  entirely, the report carries no NX character evidence at all.
 - `baseline`: `period_days`, `queries_per_day_median`, `top_domains`
   (the device's established destinations, known for at least 7 days),
   `nx_rate`, and `first_seen`. The fast lane attaches no baseline
@@ -95,7 +113,9 @@ When the NX names are mostly unique high-entropy labels
 subdomains under one or two parent domains), that is the DGA shape:
 keep, for any device class. If `top_nx_domains` is absent, the burst
 carries no character evidence and the common insufficient-context
-rule applies. If `recent.nx_query.query_complete` is false, treat
-the domain list as partial evidence only: it can support a judgement
-from what is present, but the absence of a pattern in a partial list
-is not evidence that the pattern is not there.
+rule applies. Unless `recent.nx_query.query_complete` is true and
+`recent.nx_query.nx_count_match` is true, treat the domain list as
+partial or inconsistent evidence only: it can support a judgement
+from what is present, but the absence of a pattern in such a list
+is not evidence that the pattern is not there, and incomplete
+material must never be treated as complete.
