@@ -1,0 +1,25 @@
+[Unit]
+Description=Port-scan decoy sensor (decoy_sensor.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+SupplementaryGroups=systemd-journal
+WorkingDirectory=__INSTALL_DIR__
+# nftables logs decoy SYN hits with the DECOY: prefix to the kernel
+# log; the sensor classifies and reports over SSH forced-command.
+# Enabled only on hosts where "portscan" is in enabled_sensors
+# (install.sh reflects the flag into systemd enablement).
+# -n 0: never replay old log lines as new contacts. pipefail plus
+# the sensor's EOF-is-error exit make a dead journalctl restart
+# the service instead of silently hiding behind a clean exit.
+ExecStart=/bin/bash -o pipefail -c 'journalctl -n 0 -kf --no-pager | /usr/bin/python3 __INSTALL_DIR__/decoy_sensor.py'
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

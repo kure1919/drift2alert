@@ -72,11 +72,31 @@
  "ssh_user": "ansible",
  "state_path": "~/.local/state/drift2alert/state.db",
  "unresolved": {
-  "_comment": "Unresolved buckets: observations whose MAC cannot be resolved are aggregated per (network_scope, IP) instead of becoming identities. Buckets never feed baselines, identity-age gates, or activeban reports; they only produce address-appearance notifications. ttl_days is an inactivity TTL (no tombstone is kept).",
+  "_comment": "Unresolved buckets: observations whose MAC cannot be resolved are aggregated per (network_scope, IP) instead of becoming identities. Buckets never feed baselines, identity-age gates, or activeban reports; they only produce address-appearance notifications. ttl_days is an inactivity TTL. When a bucket is retired by current identification, only its last observation time is kept for retired_retention_hours so re-collecting old logs cannot resurrect it after identification goes stale.",
   "domain_cap": 50,
   "max_per_scope": 1024,
   "max_total": 10000,
+  "retired_retention_hours": 48,
   "ttl_days": 7
  },
- "use_sudo": false
+ "use_sudo": false,
+ "enabled_sensors": [
+  "dns"
+ ],
+ "decoy": {
+  "_comment": "Optional port-scan decoy sensor (decoy_sensor.py, independent systemd service). Add \"portscan\" to enabled_sensors on hosts that run it (metis: dns+portscan, Pi Zero W: portscan only). Faces map each Wi-Fi interface to its VLAN CIDR and decoy address; only ban_ports contacts are reported to activeban over SSH forced-command (qsensor account, trigger/TTL fixed server-side), warn/record ports never report. suppress lists maintenance sources (notebook 192.168.50.8 on the human-VLAN face) that are never evidence. heartbeat_path mtime is the liveness signal (log subscription self-check), not the last detection.",
+  "faces": [
+   {"interface": "wlan0", "cidr": "192.168.20.0/24", "decoy_ip": "192.168.20.10"},
+   {"interface": "wlan1", "cidr": "192.168.10.0/24", "decoy_ip": "192.168.10.10"}
+  ],
+  "ban_ports": [22, 23, 445, 3389, 5900, 6379, 27017],
+  "warn_ports": [80, 443, 8080, 8443],
+  "suppress": [{"src": "192.168.50.8", "interface": "wlan1"}],
+  "dedup_window_seconds": 120,
+  "idle_window_seconds": 30,
+  "send_queue_max": 64,
+  "ssh_host": "qsensor@activeban-host",
+  "ssh_key": "",
+  "heartbeat_path": "~/.local/state/drift2alert/decoy-heartbeat"
+ }
 }

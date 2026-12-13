@@ -745,6 +745,31 @@ class Resolver:
                 })
         return top.mac_address
 
+    def resolve_current(self, ip, ts):
+        """現在時刻 ts で有効な同定情報だけで MAC を返す（R73）。
+
+        未解決バケットの終了判定専用。過去観測の帰属判定には使わない
+        （そちらはイベント時刻の resolve()）。STALE 由来の候補は
+        掃除根拠にしない。リースはスナップショット鮮度・リース満了を
+        _candidates()/observations_at() が既に判定している。neighbor /
+        router_neighbor / ftl_client は観測時刻が古すぎる・未来すぎる
+        候補を現在情報として扱わない。"""
+        ip = normalize_ip(ip)
+        cands = []
+        for o in self._candidates(ip, ts):
+            if o.source in ("neighbor_stale", "router_neighbor_stale"):
+                continue
+            if o.source in ("neighbor", "router_neighbor", "ftl_client"):
+                if o.observed_at > ts + 300:
+                    continue
+                if ts - o.observed_at > self.neighbor_window_seconds:
+                    continue
+            cands.append(o)
+        if not cands:
+            return None
+        cands.sort(key=lambda o: PRIORITY.get(o.source, 99))
+        return cands[0].mac_address
+
     def resolve_many(self, ip_ts):
         """{ip: イベント時刻} を {ip: mac}（解決できた分だけ）に変換する。"""
         out = {}

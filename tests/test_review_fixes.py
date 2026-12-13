@@ -198,9 +198,13 @@ res_new = resolver_for(s_new)
 # duplicate re-collection of the SAME old window, now with the MAC known
 dw.merge(conn, combined(old_pairs), {}, T0 + 8 * DAY, resolver=res_new)
 conn.commit()
-check("R04: re-collected old traffic is not re-attributed to the new MAC",
+# R73: bucket end-of-life uses current identification, so the bucket
+# is cleaned on re-collection; the old traffic itself is still never
+# re-attributed to the new MAC (event-time attribution unchanged).
+check("R04/R73: re-collected old traffic is not re-attributed, "
+      "bucket cleaned by current identification",
       "old.example.com" not in id_doms("mac:" + MAC_N)
-      and bucket("vlan20", IP_U) is not None)
+      and bucket("vlan20", IP_U) is None)
 dw.merge(conn, combined({
     (IP_U, "new.example.com"): (2, 0, T0 + 8 * DAY, T0 + 8 * DAY + 50),
 }), {}, T0 + 8 * DAY, resolver=res_new)

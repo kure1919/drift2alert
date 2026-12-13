@@ -25,7 +25,14 @@
 #   3. Generates the systemd units from systemd/*.in with your user
 #      name and this directory substituted, installs them into
 #      /etc/systemd/system (via sudo; skipped with a printed fallback
-#      if sudo is unavailable), reloads systemd and enables the timer.
+#      if sudo is unavailable), reloads systemd, and reflects the
+#      config's enabled_sensors flag into systemd enablement:
+#      "dns" -> the three drift2alert timers, "portscan" -> the
+#      decoy service. Disabled sensors are stopped and disabled, so
+#      a portscan-only host (Pi Zero W) never runs the DNS monitor
+#      and a dns-only host never runs the decoy. A config without
+#      enabled_sensors is treated as dns-only (legacy behaviour).
+#      No keys or dependencies are placed for disabled sensors.
 #
 # After installing:
 #   python3 drift2alert.py --bootstrap   # once, to seed the baseline
@@ -59,7 +66,7 @@ echo "  state:  $STATE_DIR ready"
 # 3. systemd units
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
-UNITS="drift2alert.service drift2alert.timer drift2alert-fastlane.service drift2alert-fastlane.timer drift2alert-intel.service drift2alert-intel.timer"
+UNITS="drift2alert.service drift2alert.timer drift2alert-fastlane.service drift2alert-fastlane.timer drift2alert-intel.service drift2alert-intel.timer drift2alert-decoy.service"
 for u in $UNITS; do
   sed -e "s|__USER__|$RUN_USER|g" -e "s|__INSTALL_DIR__|$SRC|g" \
     "$SRC/systemd/$u.in" > "$TMPD/$u"
@@ -75,7 +82,7 @@ elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
 else
   echo "  units:  cannot write $UNIT_DIR (no writable dir, no passwordless sudo)."
   echo "          Generated units are shown below; install them manually:"
-  echo "            sudo cp <generated> $UNIT_DIR/ && sudo systemctl daemon-reload && sudo systemctl enable --now drift2alert.timer"
+  echo "            sudo cp <generated> $UNIT_DIR/ && sudo systemctl daemon-reload && sudo systemctl enable --now <units for your enabled_sensors>"
   for u in $UNITS; do
     echo "--- $u"; cat "$TMPD/$u"
   done
@@ -84,27 +91,86 @@ else
 fi
 echo "  units:  installed into $UNIT_DIR"
 
+# enabled_sensors from the real config (after step 1 it exists).
+SENSORS="$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    cfg = {}
+sensors = cfg.get("enabled_sensors", ["dns"])
+if not isinstance(sensors, list):
+    sensors = ["dns"]
+print(" ".join(str(x) for x in sensors))
+' "$CONFIG_DIR/config.json")"
+echo "  sensors: enabled_sensors = ${SENSORS:-<none>}"
+has_sensor() {
+  case " $SENSORS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+INSTALL_FAILED=0
+# R67/R70/R72: stopping/disabling a disabled sensor must not fail
+# silently. All unit files are installed above before this point,
+# so a systemctl cat failure is never treated as "unit absent":
+# permission/bus errors and even systemctl itself being unrunnable
+# (e.g. "sudo: systemctl: command not found") must fail the
+# install rather than be misclassified by error-string matching.
+disable_unit() {
+  cat_err="$($SCTL cat "$1" 2>&1 >/dev/null)" && cat_ok=1 || cat_ok=0
+  if [ "$cat_ok" -eq 0 ]; then
+    echo "  ERROR:  cannot verify state of $1: $cat_err" >&2
+    INSTALL_FAILED=1
+    return 0
+  fi
+  if $SCTL disable --now "$1" >/dev/null 2>&1; then
+    echo "  unit:   $1 stopped/disabled"
+  else
+    echo "  ERROR:  failed to stop/disable $1" >&2
+    INSTALL_FAILED=1
+  fi
+}
+
 if command -v systemctl >/dev/null 2>&1; then
   SCTL="systemctl"
   [ -w "$UNIT_DIR" ] || SCTL="sudo systemctl"
-  $SCTL daemon-reload >/dev/null 2>&1 || true
-  if $SCTL enable --now drift2alert.timer >/dev/null 2>&1; then
-    echo "  timer:  drift2alert.timer enabled (every 30 min, :07/:37)"
-  else
-    echo "  timer:  units installed; enable manually: $SCTL enable --now drift2alert.timer"
+  if ! $SCTL daemon-reload >/dev/null 2>&1; then
+    echo "  ERROR:  systemctl daemon-reload failed; unit state cannot be verified" >&2
+    INSTALL_FAILED=1
   fi
-  if $SCTL enable --now drift2alert-fastlane.timer >/dev/null 2>&1; then
-    echo "  timer:  drift2alert-fastlane.timer enabled (every 5 min)"
+  if has_sensor dns; then
+    for t in drift2alert.timer drift2alert-fastlane.timer drift2alert-intel.timer; do
+      if $SCTL enable --now "$t" >/dev/null 2>&1; then
+        echo "  timer:  $t enabled"
+      else
+        echo "  timer:  units installed; enable manually: $SCTL enable --now $t"
+      fi
+    done
   else
-    echo "  timer:  fast lane installed; enable manually: $SCTL enable --now drift2alert-fastlane.timer"
+    for u in drift2alert.timer drift2alert-fastlane.timer drift2alert-intel.timer drift2alert.service drift2alert-fastlane.service drift2alert-intel.service; do
+      disable_unit "$u"
+    done
+    if [ "$INSTALL_FAILED" -eq 0 ]; then
+      echo "  timer:  dns sensor disabled; drift2alert timers stopped/disabled"
+    fi
   fi
-  if $SCTL enable --now drift2alert-intel.timer >/dev/null 2>&1; then
-    echo "  timer:  drift2alert-intel.timer enabled (daily intel refresh)"
+  if has_sensor portscan; then
+    if $SCTL enable --now drift2alert-decoy.service >/dev/null 2>&1; then
+      echo "  decoy:  drift2alert-decoy.service enabled"
+    else
+      echo "  decoy:  unit installed; enable manually: $SCTL enable --now drift2alert-decoy.service"
+    fi
   else
-    echo "  timer:  intel refresh installed; enable manually: $SCTL enable --now drift2alert-intel.timer"
+    disable_unit drift2alert-decoy.service
+    if [ "$INSTALL_FAILED" -eq 0 ]; then
+      echo "  decoy:  portscan sensor disabled; decoy service stopped/disabled"
+    fi
   fi
 fi
-
+if [ "$INSTALL_FAILED" -ne 0 ]; then
+  echo "install FAILED: a disabled sensor could not be stopped/disabled (see ERROR above)" >&2
+  exit 1
+fi
 echo "Next steps:"
 echo "  1. Edit $CONFIG_DIR/config.json (nodes, ssh_user, ftl_db)"
 echo "  2. Optional: cp examples/nextcloud-config.example.json $CONFIG_DIR/nextcloud.json (Talk notifications)"

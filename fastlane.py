@@ -396,6 +396,12 @@ def run(now, dry_run=False):
 
 
 def main(argv):
+    # R67: respect enabled_sensors even on direct invocation, so a
+    # portscan-only host never runs DNS detection via fastlane.
+    if "dns" not in dw.CONFIG.get("enabled_sensors", ["dns"]):
+        print("fastlane: dns sensor disabled by enabled_sensors",
+              file=sys.stderr)
+        return 0
     dry_run = "--dry-run" in argv
     run(int(time.time()), dry_run=dry_run)
     return 0

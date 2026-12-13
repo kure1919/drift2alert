@@ -66,7 +66,10 @@
                         静的マッピングの多段フォールバック）。
        unresolved       未解決バケットの上限類。ttl_days（無通信 TTL、
                         既定 7）/ max_per_scope（既定 1024）/
-                        max_total（既定 10000）/ domain_cap（既定 50）。
+                        max_total（既定 10000）/ domain_cap（既定 50）/
+                        retired_retention_hours（掃除済みバケットの
+                        処理済み時刻の保持、既定 48。再収集窓より
+                        短くはできない）。
   2. Nextcloud 共通: ~/.config/drift2alert/nextcloud.json
      nextcloud_url / talk_token / username / app_password のみを持つ。
      他の監視ツールと共有できる
@@ -84,6 +87,7 @@
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -268,6 +272,11 @@ def _load_config():
         "unresolved": _unresolved_config(cfg.get("unresolved") or {}),
         # Uptime Kuma プッシュ（任意）。push_kuma_heartbeat が参照する。
         "kuma": cfg.get("kuma") or {},
+        # センサーファミリーの有効化フラグ（metis: dns+portscan、
+        # Pi Zero W: portscan のみ）。キー自体が無い旧 config は
+        # DNS のみとして扱う。install.sh が systemd 有効化へ反映し、
+        # ここでも DNS 無効ホストで本処理を走らせない（R55）。
+        "enabled_sensors": list(cfg.get("enabled_sensors", ["dns"])),
     }
 
 
@@ -320,12 +329,19 @@ def _lease_feed_config(lf):
 
 def _unresolved_config(un):
     return {
-        # 最終通信からこの期間が過ぎたバケットは削除する（墓石なし）。
+        # 最終通信からこの期間が過ぎたバケットは削除する。
         "ttl_days": int(un.get("ttl_days", 7)),
         "max_per_scope": int(un.get("max_per_scope", 1024)),
         "max_total": int(un.get("max_total", 10000)),
         # バケットに保持するドメイン要約の件数上限。
         "domain_cap": int(un.get("domain_cap", 50)),
+        # R75: 現在の同定情報で掃除したバケットの処理済み時刻
+        # （retired_last_seen）の保持期間。再収集窓（RECENT_HOURS
+        # ＋時間境界切り下げ分）より短いと、鮮度切れ後に古い
+        # DNS ログだけでバケットが復活するので下限を強制する。
+        "retired_retention_hours": max(
+            RECENT_HOURS + 1,
+            int(un.get("retired_retention_hours", 48))),
     }
 
 
@@ -471,6 +487,11 @@ CREATE TABLE IF NOT EXISTS unresolved_buckets (
   query_count INTEGER DEFAULT 0,
   domain_summary TEXT DEFAULT '{}',
   notification_state TEXT DEFAULT '',
+  PRIMARY KEY (network_scope, ip_address)
+);
+CREATE TABLE IF NOT EXISTS unresolved_retired (
+  network_scope TEXT, ip_address TEXT,
+  retired_last_seen REAL,
   PRIMARY KEY (network_scope, ip_address)
 );
 """
@@ -859,6 +880,81 @@ def _scope_for_ip(ip):
     return _SCOPE_MAP.scope_for(ip)
 
 
+def _ensure_unresolved_retired(conn):
+    """R75 の処理済み時刻テーブル（既存 DB への追加移行）。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unresolved_retired ("
+        "  network_scope TEXT, ip_address TEXT,"
+        "  retired_last_seen REAL,"
+        "  PRIMARY KEY (network_scope, ip_address))")
+
+
+def _retired_map(conn, now):
+    """{(scope, ip): retired_last_seen}。保持期限切れはここで落とす。
+
+    掃除済みバケットの最終観測時刻だけを有限期間保持し、それ
+    以前の観測の再収集ではバケットを再生成しない（R75）。
+    MAC・宛先・学習情報は一切持たないので、IP 再割当時に過去の
+    身元が継承されることはない。期限は再収集窓より長く取る
+    （_unresolved_config で下限強制）ため、期限切れの記録が
+    落ちる頃には対象観測は通常の再収集窓からも外れている。
+    """
+    _ensure_unresolved_retired(conn)
+    cut = now - CONFIG["unresolved"]["retired_retention_hours"] * HOUR
+    conn.execute(
+        "DELETE FROM unresolved_retired WHERE retired_last_seen < ?",
+        (cut,))
+    # R77: DNS 観測時刻は Pi-hole 由来で小数部を持ち得る。処理済み
+    # 時刻も同じ精度で保持・比較する（整数化すると同一秒内の
+    # 掃除済み観測が「新しい」と誤判定されバケットが復活する）。
+    return {(scope, ip): float(last) for scope, ip, last in conn.execute(
+        "SELECT network_scope, ip_address, retired_last_seen "
+        "FROM unresolved_retired")}
+
+
+def _retire_unresolved_bucket(conn, scope, ip, last_seen):
+    """掃除するバケットの最終観測時刻を処理済みとして記録する。"""
+    _ensure_unresolved_retired(conn)
+    conn.execute(
+        "INSERT INTO unresolved_retired "
+        "  (network_scope, ip_address, retired_last_seen) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT (network_scope, ip_address) DO UPDATE SET "
+        "  retired_last_seen = MAX(retired_last_seen, "
+        "                          excluded.retired_last_seen)",
+        (scope, ip, float(last_seen)))
+
+
+def _enforce_retired_caps(conn):
+    """処理済み記録にもバケットと同じ件数上限を効かせる（R75）。
+
+    超過分は retired_last_seen の古い方から落とす。再収集窓の
+    内側にある記録が上限で落ちた場合は古い観測でバケットが
+    再生成され得るが、無制限に溜めるより有限化を優先する
+    （バケット本体の上限と同じ割り切り）。
+    """
+    _ensure_unresolved_retired(conn)
+    per = CONFIG["unresolved"]["max_per_scope"]
+    total = CONFIG["unresolved"]["max_total"]
+    scopes = [r[0] for r in conn.execute(
+        "SELECT network_scope FROM unresolved_retired "
+        "GROUP BY network_scope HAVING COUNT(*) > ?", (per,)).fetchall()]
+    for scope in scopes:
+        conn.execute(
+            "DELETE FROM unresolved_retired WHERE network_scope = ? "
+            "AND rowid NOT IN (SELECT rowid FROM unresolved_retired "
+            "WHERE network_scope = ? "
+            "ORDER BY retired_last_seen DESC LIMIT ?)",
+            (scope, scope, per))
+    n = conn.execute(
+        "SELECT COUNT(*) FROM unresolved_retired").fetchone()[0]
+    if n > total:
+        conn.execute(
+            "DELETE FROM unresolved_retired WHERE rowid NOT IN "
+            "(SELECT rowid FROM unresolved_retired "
+            "ORDER BY retired_last_seen DESC LIMIT ?)", (total,))
+
+
 def _replace_unresolved_bucket(conn, scope, ip, domains, first_ts,
                                last_ts):
     """未解決バケットの要約を、今回の収集ウィンドウの全集計で置き換える。
@@ -999,7 +1095,10 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
     #                 "first": ts, "last": ts}。バケットの要約は
     # ウィンドウ単位で丸ごと置き換えるため、ドメインを先に全部集める。
     bucket_agg = {}
-    resolved_ips = set()
+    # R75: 掃除済みバケットの処理済み時刻。それ以前の観測だけでは
+    # バケットを再生成しない（同定情報の鮮度切れ後に古い DNS
+    # ログの再収集で復活・再通知しないため）。
+    retired = _retired_map(conn, now)
     for (client, domain), (count, _nx, first_ts, last_ts) in combined["pairs"].items():
         # ペアは [first_ts, last_ts] の集約値で、途中で割ることは
         # できない。resolver 経路では最終イベント時刻の対応で代表
@@ -1021,7 +1120,6 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
         else:
             ident = attribute(client, first_ts)
         if ident.startswith("mac:"):
-            resolved_ips.add(client)
             if learn:
                 a = id_agg.setdefault((ident, domain),
                                       [0, first_ts, last_ts])
@@ -1031,14 +1129,37 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
         elif client not in SELF_IPS and learn:
             # MAC が引けない観測は identity として育てず、未解決
             # バケットへ集約する（端末同定は諦め、アドレス単位で見る）。
-            bk = bucket_agg.setdefault(
-                (_scope_for_ip(client), client),
-                {"domains": {}, "first": first_ts, "last": last_ts})
-            d = bk["domains"].setdefault(domain, [0, first_ts])
-            d[0] += count
-            d[1] = min(d[1], first_ts)
-            bk["first"] = min(bk["first"], first_ts)
-            bk["last"] = max(bk["last"], last_ts)
+            scope = _scope_for_ip(client)
+            retired_last = retired.get((scope, client))
+            if retired_last is not None and last_ts <= retired_last:
+                # R75: 掃除済みの観測の再収集。新しい未同定観測が
+                # 無い限りバケットを復活させない。
+                pass
+            else:
+                # 処理済み境界をまたぐ集約は、新しい観測が存在する
+                # ことだけを根拠にバケットを作り、開始時刻は境界の
+                # 直後へ寄せる（古い観測の first_seen で若返らせ
+                # ない。件数は集約値のため旧分を含むが、バケット
+                # 存在の根拠は境界より後の観測である）。
+                eff_first = first_ts
+                if retired_last is not None:
+                    # R77: 境界直後は retired_last の次の表現可能値。
+                    # +1 秒補正は小数時刻で first_seen > last_seen の
+                    # 時系列矛盾を作る。last_ts > retired_last が
+                    # この分岐の前提なので、nextafter は last_ts 以下。
+                    eff_first = max(
+                        first_ts,
+                        min(math.nextafter(retired_last, math.inf),
+                            last_ts))
+                bk = bucket_agg.setdefault(
+                    (scope, client),
+                    {"domains": {}, "first": eff_first,
+                     "last": last_ts})
+                d = bk["domains"].setdefault(domain, [0, eff_first])
+                d[0] += count
+                d[1] = min(d[1], eff_first)
+                bk["first"] = min(bk["first"], eff_first)
+                bk["last"] = max(bk["last"], last_ts)
         conn.execute(
             """
             INSERT INTO pairs (client, domain, first_seen, last_seen, recent_count)
@@ -1061,14 +1182,50 @@ def merge(conn, combined, learned=None, now=0, resolver=None):
     for (scope, ip), bk in bucket_agg.items():
         _replace_unresolved_bucket(conn, scope, ip, bk["domains"],
                                    bk["first"], bk["last"])
-    for ip in resolved_ips:
-        # MAC が判明したアドレスのバケットは役目を終えたので消す。
-        # バケット側の履歴は MAC identity へは移さない（継承の廃止）。
-        # 別スコープの同番アドレスは別物なので、スコープを絞って消す。
-        conn.execute(
-            "DELETE FROM unresolved_buckets "
-            "WHERE network_scope = ? AND ip_address = ?",
-            (_scope_for_ip(ip), ip))
+    if resolver is not None:
+        # R73: バケットの終了判定は「現在の有効な同定情報」で行う。
+        # DNS 観測が無くても、現在 MAC が判明した既存バケットは
+        # 掃除する。逆に、過去の解決済み DNS 観測だけを根拠に
+        # より新しい未同定観測のバケットを消さない（旧 resolved_ips
+        # の無条件削除は廃止）。現在の MAC が分かったことと過去の
+        # 通信主体が分かったことは別であり、バケットの履歴・宛先・
+        # 身元年齢は MAC identity へ一切継承しない。削除は
+        # network_scope × IP 単位で、scope が現在の判定と一致する
+        # バケットだけを対象にする（別 scope の同番は別物）。
+        # 鮮度切れ・STALE だけの情報では消さない（resolve_current）。
+        resolve_current = getattr(resolver, "resolve_current", None)
+        for scope, ip, bucket_last in conn.execute(
+                "SELECT network_scope, ip_address, last_seen "
+                "FROM unresolved_buckets").fetchall():
+            if scope != _scope_for_ip(ip):
+                continue
+            if resolve_current is not None:
+                mac = resolve_current(ip, now)
+            else:
+                mac = resolver.resolve(ip, now)
+            if mac:
+                # R75: 掃除した観測の最終時刻を処理済みとして残し、
+                # 同定情報の鮮度切れ後に古いログの再収集だけで
+                # バケットが復活しないようにする。
+                _retire_unresolved_bucket(conn, scope, ip, bucket_last)
+                conn.execute(
+                    "DELETE FROM unresolved_buckets "
+                    "WHERE network_scope = ? AND ip_address = ?",
+                    (scope, ip))
+    elif learned:
+        # 従来構成（resolver 無し）では ARP 学習分が現在の同定情報。
+        # 同じくバケット終了判定だけに使い、過去観測の帰属は
+        # ip_mac 区間モデルのまま変えない（R73）。
+        for scope, ip, bucket_last in conn.execute(
+                "SELECT network_scope, ip_address, last_seen "
+                "FROM unresolved_buckets").fetchall():
+            if scope == _scope_for_ip(ip) and learned.get(ip):
+                _retire_unresolved_bucket(conn, scope, ip, bucket_last)
+                conn.execute(
+                    "DELETE FROM unresolved_buckets "
+                    "WHERE network_scope = ? AND ip_address = ?",
+                    (scope, ip))
+    _enforce_retired_caps(conn)
     for (ident, domain), (count, first_ts, last_ts) in id_agg.items():
         conn.execute(
             """
@@ -1358,10 +1515,13 @@ def check_unresolved_buckets(conn, now):
     id_clients を見る既存チェック側の仕事で、バケットはそこに現れない）。
     """
     findings = []
+    # R73 補助: 最終通信から24時間以上経過したバケットは通知しない
+    # （掃除漏れ・再収集でも古いバケットから新規通知を出さない）。
     rows = conn.execute(
         "SELECT network_scope, ip_address, first_seen, query_count, "
         "domain_summary FROM unresolved_buckets "
-        "ORDER BY network_scope, ip_address").fetchall()
+        "WHERE last_seen >= ? "
+        "ORDER BY network_scope, ip_address", (now - DAY,)).fetchall()
     for scope, ip, fs, qc, summ in rows:
         pseudo = "unresolved:%s:%s" % (scope, ip)
         try:
@@ -2740,12 +2900,16 @@ def prune_state(conn, now):
         "AND client NOT IN (SELECT client FROM hourly) "
         "AND client NOT IN (SELECT ip FROM ip_mac)",
         (pair_cut,))
-    # 未解決バケット: 最終通信からの無通信 TTL で削除する。終了履歴や
-    # 墓石は残さない（再出現は同じキーの新規バケットとして始まる）。
+    # 未解決バケット: 最終通信からの無通信 TTL で削除する。再出現は
+    # 同じキーの新規バケットとして始まる。現在の同定情報で掃除
+    # した分だけ、処理済み時刻（R75）を有限期間残す。
     bucket_cut = now - CONFIG["unresolved"]["ttl_days"] * DAY
     conn.execute(
         "DELETE FROM unresolved_buckets WHERE last_seen < ?", (bucket_cut,))
     _enforce_bucket_caps(conn)
+    # R75: 処理済み記録も再収集窓に応じた期限と件数上限で有限化。
+    _retired_map(conn, now)
+    _enforce_retired_caps(conn)
 
 
 def _enforce_bucket_caps(conn):
@@ -2959,6 +3123,10 @@ def main():
     ap.add_argument("--label", nargs="?", const="", default=None, metavar="IP")
     args = ap.parse_args()
     now = int(datetime.now().timestamp())
+    if "dns" not in CONFIG.get("enabled_sensors", ["dns"]):
+        print("drift2alert: dns sensor disabled by enabled_sensors",
+              file=sys.stderr)
+        return 0
     try:
         if args.label is not None:
             return cmd_labels(now, args.label or None)

@@ -118,6 +118,11 @@ def build(sources, fetcher=fetch):
 
 
 def main(argv):
+    # R67: respect enabled_sensors even on direct invocation.
+    if "dns" not in dw.CONFIG.get("enabled_sensors", ["dns"]):
+        print("intel_fetch: dns sensor disabled by enabled_sensors",
+              file=sys.stderr)
+        return 0
     dry_run = "--dry-run" in argv
     cfg = dw.CONFIG
     sources = cfg["intel_sources"]
