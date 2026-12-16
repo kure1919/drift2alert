@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Port-scan decoy sensor core (Pi Zero W / metis, config-switchable).
+"""Port-scan decoy sensor core (Pi Zero W / main sensor host, config-switchable).
 
 Reads nftables log lines carrying the prefix DECOY: with IN=/SRC=/DST=/DPT=
 fields, classifies destination ports from config, and emits at most one
@@ -11,7 +11,7 @@ contact from the same source follows within the window.
 This module is the mechanical core only: no network I/O except through the
 injected `send` callable, so classification/bundling/suppression are unit
 testable off-device. The on-device wrapper tails the kernel log and sends
-the JSON event to nemesis over SSH forced-command.
+the JSON event to the activeban host over SSH forced-command.
 """
 import argparse
 import ipaddress
@@ -29,24 +29,24 @@ import uuid
 DEFAULT_CONFIG = {
     "enabled_sensors": ["portscan"],
     "faces": [
-        {"interface": "wlan0", "cidr": "192.168.20.0/24",
-         "decoy_ip": "192.168.20.10"},
-        {"interface": "wlan1", "cidr": "192.168.10.0/24",
-         "decoy_ip": "192.168.10.10"},
+        {"interface": "wlan0", "cidr": "192.168.200.0/24",
+         "decoy_ip": "192.168.200.10"},
+        {"interface": "wlan1", "cidr": "192.168.100.0/24",
+         "decoy_ip": "192.168.100.10"},
     ],
     "ban_ports": [22, 23, 445, 3389, 5900, 6379, 27017],
     "warn_ports": [80, 443, 8080, 8443],
     # Maintenance suppression (S06): source + receiving interface must
-    # both match. Notebook is 192.168.50.8, arriving routed on the
+    # both match. Notebook is 192.168.150.8, arriving routed on the
     # human-VLAN face; confirm the face name on the real device.
-    "suppress": [{"src": "192.168.50.8", "interface": "wlan1"}],
+    "suppress": [{"src": "192.168.150.8", "interface": "wlan1"}],
     # Bundling window (design): ends at max 120s from first contact
     # or 30s without contact, whichever comes first.
     "dedup_window_seconds": 120,
     "idle_window_seconds": 30,
     "max_tracked_sources": 256,
     "ttl_seconds": 21600,
-    # SSH forced-command reporting to nemesis (qsensor account).
+    # SSH forced-command reporting to the activeban host (qsensor account).
     # The receiver fixes trigger/TTL server-side; the sensor only
     # sends {ip, evidence, report_id}.
     "ssh_host": "qsensor@activeban-host",
@@ -254,7 +254,7 @@ def load_config(path):
 
     Accepts either a standalone decoy config object or the shared
     drift2alert config.json with a "decoy" section and a top-level
-    "enabled_sensors" list (metis runs dns+portscan, Pi Zero W runs
+    "enabled_sensors" list (the main sensor host runs dns+portscan, Pi Zero W runs
     portscan only; the flag decides, no code change per host).
     """
     with open(path, encoding="utf-8") as fh:

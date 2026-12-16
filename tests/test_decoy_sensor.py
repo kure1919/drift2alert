@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import decoy_sensor as ds
 
 
-def line(src="192.168.20.100", dst="192.168.20.10", dport=22,
+def line(src="192.168.200.100", dst="192.168.200.10", dport=22,
          iface="wlan0"):
     return ("kernel: DECOY: IN=%s OUT= SRC=%s DST=%s PROTO=TCP "
             "SPT=40000 DPT=%d SYN" % (iface, src, dst, dport))
@@ -35,7 +35,7 @@ class SensorTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         ev = self.sent[0]["evidence"]
         self.assertEqual(ev["destination_ports"], [22])
-        self.assertEqual(self.sent[0]["ip"], "192.168.20.100")
+        self.assertEqual(self.sent[0]["ip"], "192.168.200.100")
 
     def test_warn_and_record_ports_never_report(self):
         for p in (80, 443, 8080, 12345):
@@ -47,7 +47,7 @@ class SensorTest(unittest.TestCase):
                          [23, 80, 443, 8080, 12345])
 
     def test_suppression_needs_src_and_interface(self):
-        maint = line(src="192.168.50.8", dst="192.168.10.10",
+        maint = line(src="192.168.150.8", dst="192.168.100.10",
                      iface="wlan1")
         # src outside face CIDR is rejected before suppression anyway;
         # suppression guards the routed-maintenance case in config.
@@ -58,7 +58,7 @@ class SensorTest(unittest.TestCase):
         self.assertIsNone(self.sensor.handle_line(
             line(dst="192.168.20.99")))                 # not the decoy
         self.assertIsNone(self.sensor.handle_line(
-            line(src="192.168.10.100")))                # wrong VLAN src
+            line(src="192.168.100.100")))                # wrong VLAN src
         self.assertIsNone(self.sensor.handle_line(
             line(iface="wlan9")))                       # unknown face
         self.assertIsNone(self.sensor.handle_line("unrelated log"))
@@ -100,13 +100,13 @@ class SenderConfigTest(unittest.TestCase):
             return Proc(1 if len(calls) < 3 else 0)
 
         send = ds.make_ssh_sender(
-            {"ssh_host": "qsensor@nemesis", "ssh_key": "~/.ssh/decoy"},
+            {"ssh_host": "qsensor@activeban-host", "ssh_key": "~/.ssh/decoy"},
             runner=runner, sleep=lambda _: None)
-        self.assertTrue(send({"ip": "192.168.20.100", "evidence": {}}))
+        self.assertTrue(send({"ip": "192.168.200.100", "evidence": {}}))
         self.assertEqual(len(calls), 3)
         argv = calls[0][0]
         self.assertIn("StrictHostKeyChecking=yes", argv)
-        self.assertEqual(argv[-1], "qsensor@nemesis")
+        self.assertEqual(argv[-1], "qsensor@activeban-host")
 
     def test_ssh_sender_gives_up_after_budget(self):
         def runner(argv, input, capture_output, timeout):
@@ -114,7 +114,7 @@ class SenderConfigTest(unittest.TestCase):
 
         send = ds.make_ssh_sender({"send_retries": 2}, runner=runner,
                                   sleep=lambda _: None)
-        self.assertFalse(send({"ip": "192.168.20.100"}))
+        self.assertFalse(send({"ip": "192.168.200.100"}))
 
     def test_load_config_shared_drift2alert_shape(self):
         import tempfile
@@ -336,8 +336,8 @@ class PipeReadTest(unittest.TestCase):
         thread = threading.Thread(target=consume, daemon=True)
         thread.start()
         payload = (line(dport=22) + "\n"
-                   + line(src="192.168.20.101", dport=23) + "\n"
-                   + line(src="192.168.20.102", dport=445))
+                   + line(src="192.168.200.101", dport=23) + "\n"
+                   + line(src="192.168.200.102", dport=445))
         os.write(write_fd, payload.encode())  # last line partial
         deadline = time.time() + 5
         while len(sent) < 2 and time.time() < deadline:

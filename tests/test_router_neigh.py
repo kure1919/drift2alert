@@ -32,9 +32,9 @@ T0 = 1_800_000_000
 MAC = "aa:bb:cc:dd:ee:01"
 MAC2 = "aa:bb:cc:dd:ee:02"
 IFACES = {
-    "br-lan.10": ["192.168.10.0/24", "fd3c:5b49:b4ca:10::/64"],
+    "br-lan.10": ["192.168.10.0/24", "fd12:3456:789a:10::/64"],
     "br-lan.20": ["192.168.20.0/24"],
-    "br-lan.50": ["192.168.50.0/24", "fd3c:5b49:b4ca::/64"],
+    "br-lan.50": ["192.168.50.0/24", "fd12:3456:789a::/64"],
 }
 
 passed = failed = 0
@@ -61,24 +61,24 @@ def obs_of(entries, fetched_at=T0, now=T0, ifaces=IFACES):
 # --- basic attribution across L3 -------------------------------------
 entries = [
     entry("192.168.10.55", "br-lan.10", MAC, "REACHABLE"),
-    entry("fd3c:5b49:b4ca:10::1234", "br-lan.10", MAC, "REACHABLE"),
-    entry("fd3c:5b49:b4ca:10::9876", "br-lan.10", MAC, "DELAY"),
+    entry("fd12:3456:789a:10::1234", "br-lan.10", MAC, "REACHABLE"),
+    entry("fd12:3456:789a:10::9876", "br-lan.10", MAC, "DELAY"),
     entry("192.168.20.145", "br-lan.20", MAC2, "REACHABLE"),
 ]
 res = resolver.Resolver(observations=obs_of(entries))
 check("VLAN10 ULA resolves to device MAC",
-      res.resolve("fd3c:5b49:b4ca:10::1234", T0) == MAC)
+      res.resolve("fd12:3456:789a:10::1234", T0) == MAC)
 check("same device v4 and v6 merge to one MAC",
       res.resolve("192.168.10.55", T0) == MAC)
 check("rotated privacy address merges to same MAC",
-      res.resolve("fd3c:5b49:b4ca:10::9876", T0) == MAC)
+      res.resolve("fd12:3456:789a:10::9876", T0) == MAC)
 check("IoT VLAN v4 resolves", res.resolve("192.168.20.145", T0) == MAC2)
 
 # --- R39: interface / CIDR constraints --------------------------------
 entries = [
     entry("192.168.90.1", "wan", "11:22:33:44:55:66", "REACHABLE"),
     entry("192.168.20.99", "br-lan.10", MAC2, "REACHABLE"),  # wrong dev
-    entry("fd3c:5b49:b4ca:20::1", "br-lan.20", MAC2, "REACHABLE"),
+    entry("fd12:3456:789a:20::1", "br-lan.20", MAC2, "REACHABLE"),
 ]
 res = resolver.Resolver(observations=obs_of(entries))
 check("R39: WAN next-hop never resolves",
@@ -86,7 +86,7 @@ check("R39: WAN next-hop never resolves",
 check("R39: address outside its interface CIDR never resolves",
       res.resolve("192.168.20.99", T0) is None)
 check("R39: v6 on v4-only interface never resolves",
-      res.resolve("fd3c:5b49:b4ca:20::1", T0) is None)
+      res.resolve("fd12:3456:789a:20::1", T0) is None)
 check("R39: unconfigured interface map disables the source",
       obs_of(entries, ifaces={}) == [])
 check("R39: all-invalid CIDRs disable the source",
@@ -139,7 +139,7 @@ check("fresh router neighbor outranks DHCP lease (real traffic)",
 # --- text format (OpenWrt ip-tiny has no -j) ----------------------------
 text = (
     "192.168.10.55 dev br-lan.10 lladdr %s REACHABLE\n"
-    "fd3c:5b49:b4ca:10::1234 dev br-lan.10 lladdr %s router STALE\n"
+    "fd12:3456:789a:10::1234 dev br-lan.10 lladdr %s router STALE\n"
     "192.168.90.1 dev wan lladdr 11:22:33:44:55:66 REACHABLE\n"
     "fe80::1 dev br-lan.10 lladdr %s REACHABLE\n"
 ) % (MAC, MAC, MAC)
@@ -147,7 +147,7 @@ res = resolver.Resolver(observations=resolver.router_neigh_observations(
     text, T0, T0, IFACES))
 check("text format: v4 resolves", res.resolve("192.168.10.55", T0) == MAC)
 check("text format: v6 STALE resolves as stale tier",
-      res.resolve("fd3c:5b49:b4ca:10::1234", T0) == MAC)
+      res.resolve("fd12:3456:789a:10::1234", T0) == MAC)
 check("text format: WAN and link-local excluded",
       res.resolve("192.168.90.1", T0) is None
       and res.resolve("fe80::1", T0) is None)
@@ -159,17 +159,17 @@ check("old events beyond neighbor window are not repainted",
                   T0 - resolver.NEIGHBOR_WINDOW_SECONDS - 1) is None)
 
 # --- R42: IPv6 notation normalization -----------------------------------
-entries = [entry("fd3c:5b49:b4ca:0010:0000:0000:0000:0001",
+entries = [entry("fd12:3456:789a:0010:0000:0000:0000:0001",
                  "br-lan.10", MAC, "REACHABLE")]
 res = resolver.Resolver(observations=obs_of(entries))
 check("R42: expanded notation in table, compressed query resolves",
-      res.resolve("fd3c:5b49:b4ca:10::1", T0) == MAC)
+      res.resolve("fd12:3456:789a:10::1", T0) == MAC)
 check("R42: expanded query also resolves",
-      res.resolve("FD3C:5B49:B4CA:0010:0000:0000:0000:0001", T0) == MAC)
+      res.resolve("FD12:3456:789A:0010:0000:0000:0000:0001", T0) == MAC)
 res = resolver.Resolver(
-    static_map={"fd3c:5b49:b4ca:0010:0000:0000:0000:0001": MAC})
+    static_map={"fd12:3456:789a:0010:0000:0000:0000:0001": MAC})
 check("R42: static map keys normalized too",
-      res.resolve("fd3c:5b49:b4ca:10::1", T0) == MAC)
+      res.resolve("fd12:3456:789a:10::1", T0) == MAC)
 
 # --- R43: future mtime ---------------------------------------------------
 check("R43: far-future fetched_at drops the source",

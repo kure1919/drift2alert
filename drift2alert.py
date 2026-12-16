@@ -272,7 +272,7 @@ def _load_config():
         "unresolved": _unresolved_config(cfg.get("unresolved") or {}),
         # Uptime Kuma プッシュ（任意）。push_kuma_heartbeat が参照する。
         "kuma": cfg.get("kuma") or {},
-        # センサーファミリーの有効化フラグ（metis: dns+portscan、
+        # センサーファミリーの有効化フラグ（メインセンサー機: dns+portscan、
         # Pi Zero W: portscan のみ）。キー自体が無い旧 config は
         # DNS のみとして扱う。install.sh が systemd 有効化へ反映し、
         # ここでも DNS 無効ホストで本処理を走らせない（R55）。
@@ -348,7 +348,7 @@ def _unresolved_config(un):
 def _activeban_config(ab):
     return {
         "enabled": bool(ab.get("enabled", False)),
-        # 例: "qdetect@nemesis"。forced-command キー前提。
+        # 例: "qdetect@activeban-host"。forced-command キー前提。
         "ssh_host": ab.get("ssh_host", ""),
         "ssh_key": ab.get("ssh_key", ""),
         # テスト/同一ホスト用に ssh の代わりのコマンド列を指定できる。
