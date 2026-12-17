@@ -3298,52 +3298,208 @@ def flush_bridge_outbox(conn):
 
 
 # ---------------------------------------------------------------- 通知
+# Nextcloud Talk は認証情報（Basic）を送る宛先なので、activeban の
+# Nextcloud 通知と同じ契約に揃える（R101）: 設定読み込み時に URL を
+# 検証し（https のみ、ホスト必須、userinfo/クエリ/フラグメント不可）、
+# 通信では自動リダイレクトを追わない。Location は設定時検証を通らず、
+# urllib の既定動作は別ホストや HTTPS→HTTP へも Authorization を
+# 保持したまま追随するため。設定には最終 URL を指定する。検証失敗・
+# 3xx とも通常の配信失敗として例外にし、既存の spool 処理に倒す
+# （成功扱いで通知を消さない）。設定ファイルが無い場合だけ従来通り
+# 標準出力への通知で成功扱い。
+import ipaddress as _ipaddress
+import urllib.error as _urllib_error
+import urllib.parse as _urllib_parse
+
 NEXTCLOUD_CONFIG_PATH = os.environ.get(
     "DRIFT2ALERT_NEXTCLOUD_CONFIG",
     os.path.expanduser("~/.config/drift2alert/nextcloud.json"),
 )
 
 
+def _valid_url_host(host):
+    """ホスト名または IP リテラルとして有効か。単一ラベルの LAN 名
+    と末尾ドット付き FQDN は可。アンダースコア等の DNS ホスト名に
+    使えない文字、空ラベル、先頭・末尾ハイフンは不可。
+    inet_aton 式の数値表記（2130706433、0x7f.1、127.1、999.1.1.1）は
+    解決側が別のアドレスとして読む恐れがあるためホスト名として
+    扱わない（正しい IPv4 リテラルは先に通る）。"""
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        _ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if ":" in host:
+        return False
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    labels = name.split(".")
+    if all(re.fullmatch(r"0[xX][0-9A-Fa-f]+|[0-9]+", label)
+           for label in labels):
+        return False
+    for label in labels:
+        if not 1 <= len(label) <= 63 or label[0] == "-" \
+                or label[-1] == "-" \
+                or not all(c.isalnum() or c == "-" for c in label):
+            return False
+        try:
+            if len(label.encode("idna")) > 63:
+                return False
+        except UnicodeError:
+            return False
+    return True
+
+
+def validate_base_url(value, allowed_schemes):
+    """認証情報を送る base URL を検証し、正規化した URL を返す。
+    不正なら理由付き ValueError（値そのものは含めない: userinfo に
+    パスワードが混ざっていてもログへ漏らさないため）。
+    許可スキーム以外、ホスト無し、userinfo、クエリ/フラグメント、
+    空・範囲外ポート、空白/制御文字/バックスラッシュは設定エラー。
+    パス接頭辞（サブディレクトリ配備）は可。"""
+    if not isinstance(value, str) or not value:
+        raise ValueError("URL must be a non-empty string")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value) \
+            or "\\" in value:
+        raise ValueError(
+            "URL contains whitespace, a control character, "
+            "or a backslash")
+    try:
+        parts = _urllib_parse.urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("unparsable URL (%s)" % exc)
+    scheme = parts.scheme.lower()
+    if scheme not in allowed_schemes:
+        raise ValueError("URL scheme must be %s"
+                         % "/".join(sorted(allowed_schemes)))
+    if not parts.netloc or not host:
+        raise ValueError("URL has no host")
+    if parts.username is not None or parts.password is not None \
+            or "@" in parts.netloc:
+        raise ValueError("URL must not contain userinfo")
+    if not _valid_url_host(host):
+        raise ValueError(
+            "URL host is not a valid hostname or IP literal")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("URL port out of range")
+    # 空ポート "host:" や余分なコロン "host:443:80" を弾く
+    # （urlsplit は前者を port=None として通してしまう）。
+    if parts.netloc.startswith("["):
+        rest = parts.netloc[parts.netloc.index("]") + 1:]
+    elif ":" in parts.netloc:
+        rest = ":" + parts.netloc.split(":", 1)[1]
+    else:
+        rest = ""
+    if rest and not re.fullmatch(r":[0-9]+", rest):
+        raise ValueError("URL port is invalid")
+    if parts.query or parts.fragment:
+        raise ValueError(
+            "base URL must not contain a query or fragment")
+    if any(ord(c) > 0x7e for c in parts.path):
+        raise ValueError("URL path must be percent-encoded ASCII")
+    netloc = "[%s]" % host if ":" in host else host
+    if port is not None:
+        netloc += ":%d" % port
+    return _urllib_parse.urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """リダイレクト要求を作らない: 3xx は HTTPError になる。
+    同一オリジンでも追わない（最終 URL を設定する契約）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_no_redirect(req, timeout):
+    """認証付き HTTP 要求を自動リダイレクトなしで開く。
+    3xx 応答では後続要求を一切出さず HTTPError を送出する。"""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _nextcloud_config():
     """Nextcloud 共通設定を読む（他の監視ツールと共有できるファイル）。
 
-    戻り値: (nextcloud_url, talk_token, username, app_password)
-    読めなければ全て空文字。
+    戻り値: (nextcloud_url, talk_token, username, app_password)。
+    nextcloud_url は検証・正規化済み（https のみ）。
+    ファイルが無ければ全て空文字（標準出力通知）。在るのに読めない・
+    不正なら ValueError: 認証情報は送らず、呼び出し側の spool 処理に
+    倒す。username / app_password は両方あるか両方無いかのどちらか。
     """
     try:
         with open(NEXTCLOUD_CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
-        return (
-            cfg["nextcloud_url"],
-            cfg["talk_token"],
-            cfg.get("username", ""),
-            cfg.get("app_password", ""),
-        )
-    except Exception:
+    except FileNotFoundError:
         return "", "", "", ""
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError("cannot read nextcloud config: %s" % e)
+    if not isinstance(cfg, dict):
+        raise ValueError("nextcloud config must be an object")
+    values = {}
+    for key in ("nextcloud_url", "talk_token",
+                "username", "app_password"):
+        value = cfg.get(key, "")
+        if not isinstance(value, str) \
+                or any(ord(c) <= 0x1f or ord(c) == 0x7f
+                       for c in value):
+            raise ValueError(
+                "nextcloud config %s must be a string without "
+                "control characters" % key)
+        values[key] = value
+    if not values["talk_token"]:
+        raise ValueError(
+            "nextcloud config talk_token must be non-empty")
+    if bool(values["username"]) != bool(values["app_password"]):
+        raise ValueError(
+            "nextcloud config username and app_password must be "
+            "set together")
+    # activeban の Nextcloud 契約と同じく HTTPS のみ。http への
+    # 格下げや file/ftp 等へ認証情報を送らない。
+    base_url = validate_base_url(values["nextcloud_url"], {"https"})
+    return (base_url, values["talk_token"],
+            values["username"], values["app_password"])
 
 
 def post_talk(message):
-    """Nextcloud Talk に投稿する。共通設定が読めなければ標準出力に出して成功扱い。
-
-    timeout は 45s。
+    """Nextcloud Talk に投稿する。共通設定ファイルが無ければ標準出力に
+    出して成功扱い。設定不正・配信失敗（リダイレクト拒否を含む）は
+    例外にし、呼び出し側が spool する。timeout は 45s。
     """
     base, token, user, password = _nextcloud_config()
     if not base or not token:
         print(message)
         return
-    url = base.rstrip("/") + "/ocs/v2.php/apps/spreed/api/v1/chat/" + token
+    url = (base + "/ocs/v2.php/apps/spreed/api/v1/chat/"
+           + _urllib_parse.quote(token, safe=""))
     body = json.dumps({"message": message}).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("OCS-APIRequest", "true")
     req.add_header("Accept", "application/json")
     if user:
-        token = base64.b64encode(("%s:%s" % (user, password)).encode("utf-8"))
-        req.add_header("Authorization", "Basic " + token.decode("ascii"))
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        if resp.status >= 300:
-            raise RuntimeError("Talk POST failed: HTTP %d" % resp.status)
+        cred = base64.b64encode(
+            ("%s:%s" % (user, password)).encode("utf-8"))
+        req.add_header("Authorization",
+                       "Basic " + cred.decode("ascii"))
+    try:
+        with open_no_redirect(req, timeout=45) as resp:
+            if resp.status >= 300:
+                raise RuntimeError(
+                    "Talk POST failed: HTTP %d" % resp.status)
+    except _urllib_error.HTTPError as e:
+        if 300 <= e.code < 400:
+            # Location は記録しない（サーバー供給値のため）。
+            raise RuntimeError(
+                "Talk POST failed: HTTP %d redirect refused "
+                "(configure the final nextcloud_url)" % e.code)
+        raise
 
 
 def _talk_spool_path():
