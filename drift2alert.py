@@ -50,6 +50,14 @@
                         nx_evidence_total_timeout_seconds（同追加
                         クエリの一回の検知処理全体での上限秒、既定 60。
                         予算切れの端末は従来 evidence で report する）。
+                        この追加取得の待ちは明示的に許容する（R102）:
+                        本線は30分バッチで、NIGHT 窓は検知時点で既に
+                        終了から1時間以上経っており、待ちは端末ごと
+                        上限と全体予算で有界。既存収集（25時間窓の
+                        (client, domain) 集約と時間別件数）からは
+                        夜間窓だけのドメイン別件数を切り出せないため、
+                        追加取得を既存収集で代替はしない。fastlane /
+                        decoy は別プロセスでこの待ちの影響を受けない。
                         drift2alert は読み取り専用のまま、危険シグナルと
                         カナリアだけを SSH 越しに report する。
        intel            脅威インテル突き合わせ（任意・既定は無効）。
@@ -101,6 +109,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from datetime import datetime, timedelta, timezone
 
@@ -2451,6 +2460,9 @@ def _night_recent(conn, identity, now):
         "unique_domains_exact": False,
         "omitted_domains": None,
         "omitted_queries": None,
+        # R103: queries whose domain name could not be collected
+        # (empty/non-string in FTL). Null = unknown, never zero.
+        "unnamed_queries": None,
         "domain_classes": None,
         "reply_types": None,
         "reply_types_complete": False,
@@ -2542,21 +2554,27 @@ def _aggregate_domain_results(results):
     truncated = False
     malformed = False
     total = 0
+    # R103: queries with no collectable domain name, summed over the
+    # responding nodes. None = unknown for at least one node (the
+    # breakdown must not be called complete then).
+    unnamed_total = 0
     reply_types = {}
     reply_nodes = 0
     for data in results:
         if not isinstance(data, dict):
             raise ValueError("domain collect response is not an object")
-        truncated = truncated or bool(data.get("truncated"))
+        node_truncated = bool(data.get("truncated"))
+        truncated = truncated or node_truncated
+        node_malformed = False
         listed = 0
         for item in data.get("domains") or []:
             try:
                 domain, count, nx = item[0], int(item[1]), int(item[2])
             except (TypeError, ValueError, IndexError):
-                malformed = True
+                malformed = node_malformed = True
                 continue
             if not isinstance(domain, str) or not domain or count < 0:
-                malformed = True
+                malformed = node_malformed = True
                 continue
             entry = counts.setdefault(domain, [0, 0])
             entry[0] += count
@@ -2567,8 +2585,27 @@ def _aggregate_domain_results(results):
                 or not isinstance(node_total, int) \
                 or node_total < listed:
             node_total = listed
-            malformed = True
+            malformed = node_malformed = True
         total += node_total
+        # unnamed_total is part of node_total but of no domain entry.
+        # The collector reports it explicitly; when absent (older
+        # collector shape) it is derivable only from an untruncated,
+        # internally consistent response. Anything inconsistent is
+        # malformed with the missing count unknown, never guessed.
+        unnamed = data.get("unnamed_total")
+        if unnamed is None and not node_truncated \
+                and not node_malformed:
+            unnamed = node_total - listed
+        if isinstance(unnamed, bool) \
+                or not isinstance(unnamed, int) \
+                or unnamed < 0 \
+                or listed + unnamed > node_total \
+                or (not node_truncated
+                    and listed + unnamed != node_total):
+            malformed = True
+            unnamed_total = None
+        elif unnamed_total is not None:
+            unnamed_total += unnamed
         node_reply = data.get("reply_types")
         if isinstance(node_reply, dict):
             reply_nodes += 1
@@ -2583,6 +2620,7 @@ def _aggregate_domain_results(results):
         "_total": total,
         "_truncated": truncated,
         "_malformed": malformed,
+        "_unnamed_total": unnamed_total,
         "_reply_types": reply_types if reply_nodes else None,
         "_reply_types_complete": reply_nodes == len(results),
         "_nx_known": reply_nodes == len(results),
@@ -2616,6 +2654,9 @@ def fetch_night_evidence(conn, identity, now, start, end, fetch=None,
         "segments": 0,
         "truncated": False,
         "malformed": False,
+        # R103: queries included in query_total whose domain name
+        # could not be collected. Null = unknown.
+        "unnamed_queries": None,
         "detection_queries": None,
         "query_total": None,
         "count_delta": None,
@@ -2692,15 +2733,27 @@ def fetch_night_evidence(conn, identity, now, start, end, fetch=None,
         return {"domain_query": status}
     status["truncated"] = agg.pop("_truncated")
     status["malformed"] = agg.pop("_malformed")
+    status["unnamed_queries"] = agg.pop("_unnamed_total")
     status["query_total"] = agg.pop("_total")
     reply_types = agg.pop("_reply_types")
     reply_complete = agg.pop("_reply_types_complete")
     nx_known = agg.pop("_nx_known")
     status["count_delta"] = status["query_total"] - detection_queries
-    status["query_complete"] = (
+    # R103: retrieval completeness and total consistency are
+    # separate facts. query_complete means the named breakdown
+    # covers every query: all nodes answered, nothing truncated or
+    # malformed, and no unnamed queries. count_match compares the
+    # totals (unnamed included) and is decidable whenever the
+    # aggregated total itself is trustworthy, even when unnamed
+    # queries make the breakdown incomplete. A mismatch can be an
+    # excess (count_delta > 0) as well as a shortfall; neither is
+    # a mere lower bound.
+    total_trustworthy = (
         status["nodes_succeeded"] == status["nodes_queried"]
         and not status["truncated"] and not status["malformed"])
-    if status["query_complete"]:
+    status["query_complete"] = bool(
+        total_trustworthy and status["unnamed_queries"] == 0)
+    if total_trustworthy:
         status["count_match"] = (
             status["query_total"] == detection_queries)
     entries = []
@@ -2739,7 +2792,9 @@ def fetch_night_evidence(conn, identity, now, start, end, fetch=None,
         "unique_domains": len(counts),
         "unique_domains_exact": status["query_complete"],
         "omitted_domains": len(counts) - len(listed),
+        # Includes unnamed_queries (they are in no listed domain).
         "omitted_queries": status["query_total"] - listed_queries,
+        "unnamed_queries": status["unnamed_queries"],
         "domain_classes": class_summary,
         "reply_types": reply_types,
         "reply_types_complete": bool(
@@ -2791,7 +2846,7 @@ def _cap_night_evidence_size(evidence):
         recent["past_nights"].pop(0)
     return evidence
 
-def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
+def _build_activeban_event(conn, identity, kind, now, nx_deadline=None):
     """検知結果を activeban の report イベント（JSON dict）に変換する。
 
     nx_deadline は判断材料の追加クエリ全体予算の期限（R39、
@@ -2907,6 +2962,7 @@ def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
                 "segments": 0,
                 "truncated": False,
                 "malformed": False,
+                "unnamed_queries": None,
                 "detection_queries": None,
                 "query_total": None,
                 "count_delta": None,
@@ -2940,6 +2996,28 @@ def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
     return None
 
 
+def _ensure_report_id(event):
+    """Give a REPORT event its report_id if it does not carry one.
+
+    R99: the id is assigned when the report is generated and the
+    stored outbox JSON (id included) is resent verbatim on retry,
+    so a lost ACK resends the same report and the receiver's
+    persistent id check can recognise it as the same event instead
+    of a new detection.
+    """
+    if event is not None and not (
+            isinstance(event.get("report_id"), str)
+            and event["report_id"]):
+        event["report_id"] = uuid.uuid4().hex
+    return event
+
+
+def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
+    return _ensure_report_id(
+        _build_activeban_event(conn, identity, kind, now,
+                               nx_deadline=nx_deadline))
+
+
 def canary_alert_key(identity_or_mac, domain, last_seen):
     """canary 報告の重複排除キー (alerts の client, akey)。
 
@@ -2958,6 +3036,21 @@ def canary_alert_key(identity_or_mac, domain, last_seen):
     else:
         client = s
     return client, "%s@%d" % (domain, int(last_seen))
+
+
+def canary_report_id(identity_or_mac, domain, last_seen):
+    """Deterministic report_id for one canary query (R99).
+
+    The same query identity that dedupes suppression across lanes
+    (canary_alert_key) also identifies the report, so a resend of
+    the same probe -- fastlane retry, main-lane outbox retry, or a
+    cross-lane race -- carries the same report_id, while a
+    deliberate re-probe (new last_seen) is a new report.
+    """
+    client, akey = canary_alert_key(identity_or_mac, domain, last_seen)
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        "drift2alert-canary|%s|%s" % (client, akey)).hex
 
 
 def check_canary(conn, now):
@@ -2983,16 +3076,45 @@ def check_canary(conn, now):
     return out
 
 
-def build_canary_event(conn, identity, domain, count):
+def build_canary_event(conn, identity, domain, count, last_seen=None):
     test_id = ""
     if domain != CANARY_DOMAIN:
         test_id = domain[: -len(CANARY_DOMAIN)].rstrip(".").split(".")[0]
-    return {"device": _device_for_identity(conn, identity),
+    event = {"device": _device_for_identity(conn, identity),
             "trigger": "canary", "reason": "canary test probe",
             "ttl": CONFIG["activeban"]["canary_ttl_seconds"],
             "evidence": {"canary_domain": domain, "test_id": test_id,
                          "recent": {"window_seconds": HOUR,
                                     "counts": {"queries": count}}}}
+    if last_seen is not None:
+        event["report_id"] = canary_report_id(identity, domain,
+                                              last_seen)
+    return _ensure_report_id(event)
+
+
+def classify_activeban_response(res):
+    """Classify a report response: accepted / refused / retryable.
+
+    R99, following the decoy sensor's contract: the receiver CLI
+    exits normally even when it refuses a report, so the JSON body
+    decides. ok:true is acceptance (including a duplicate of an
+    originally accepted report). ok:false with retryable:true is a
+    transient failure (e.g. receiver state-save failure) and the
+    report must be resent with the same report_id. ok:false
+    without retryable is a definitive refusal (protected target,
+    cooldown, duplicate of a refused report): terminal, but not a
+    success. Anything else -- non-object, missing/non-boolean ok --
+    is an unknown outcome and is treated as retryable, never as
+    delivered. Transport failures raise in send_activeban and are
+    likewise retryable at the call site.
+    """
+    if isinstance(res, dict) and isinstance(res.get("ok"), bool):
+        if res["ok"]:
+            return "accepted"
+        if res.get("retryable"):
+            return "retryable"
+        return "refused"
+    return "retryable"
 
 
 def send_activeban(event):
@@ -3041,6 +3163,22 @@ def queue_bridge_events(conn, findings, now,
     同一 (identity, kind) の所見が重なっても REPORT は1件だけ積む
     （重複 BAN 要求を作らない。再送は bridge_outbox の同一行の
     リトライが担い、activeban 側でも同一材料は重複として扱われる）。
+
+    R102: the evidence wait above is explicitly accepted. The
+    main lane is a 30-minute batch and the NIGHT window ended
+    at least an hour before detection, so a bounded wait
+    (per-device cap, shared run budget; local aggregation of
+    the capped collector response follows it) does not delay
+    initial response in any meaningful sense, and the report
+    still goes out in the same run when the fetch fails. The
+    existing collection cannot substitute: pairs/id_pairs
+    aggregate domains over the whole 25-hour collection window
+    and hourly has no domain dimension, so a night-only domain
+    breakdown cannot be derived without misattributing daytime
+    queries or adding per-domain hourly state to every run.
+    No new state and no second REPORT are introduced for this;
+    fastlane and the decoy sensor are separate processes and
+    are not delayed by this wait.
     """
     cfg = CONFIG["activeban"]
     if not cfg["enabled"]:
@@ -3068,6 +3206,9 @@ def queue_bridge_events(conn, findings, now,
             conn, identity, kind, now, nx_deadline=evidence_deadline)
         if event is None:
             continue
+        # report_id is fixed here, in the stored JSON; retries
+        # resend this row verbatim (R99).
+        _ensure_report_id(event)
         conn.execute(
             "INSERT INTO bridge_outbox (queued_at, identity, kind, event) "
             "VALUES (?, ?, ?, ?)",
@@ -3075,7 +3216,8 @@ def queue_bridge_events(conn, findings, now,
         queued += 1
     if cfg["canary"]:
         for identity, domain, count, last_seen in check_canary(conn, now):
-            event = build_canary_event(conn, identity, domain, count)
+            event = build_canary_event(conn, identity, domain, count,
+                                       last_seen=last_seen)
             conn.execute(
                 "INSERT INTO bridge_outbox (queued_at, identity, kind, event) "
                 "VALUES (?, ?, ?, ?)",
@@ -3091,11 +3233,19 @@ def queue_bridge_events(conn, findings, now,
 
 
 def flush_bridge_outbox(conn):
-    """bridge_outbox を古い順に送信し、成功した行だけ消す。例外は投げない。
+    """Send bridge_outbox rows oldest first. Never raises.
 
-    失敗した行は attempts と last_error を残して次回実行で再試行する。
-    Talk 通知とは完全に独立で、片方の失敗がもう片方を止めない。
-    戻り値は (送信成功数, 残数)。
+    R99 response contract (classify_activeban_response): a row is
+    deleted only on a terminal outcome -- accepted, or definitively
+    refused (logged as refused and not counted as sent, so a
+    refusal is never recorded as success). Retryable refusals,
+    malformed/unknown responses, and transport failures keep the
+    row, with attempts/last_error recorded, for the next run; the
+    stored JSON including its report_id is resent verbatim, so a
+    lost ACK does not become a second detection. Rows queued
+    before report_id existed get one assigned and persisted before
+    their first send under this code, for the same reason.
+    Returns (accepted count, remaining count).
     """
     rows = conn.execute(
         "SELECT id, identity, kind, event FROM bridge_outbox ORDER BY id"
@@ -3103,13 +3253,37 @@ def flush_bridge_outbox(conn):
     sent = 0
     for row_id, identity, kind, event_json in rows:
         try:
-            res = send_activeban(json.loads(event_json))
-            print("activeban report (%s, %s): %s"
-                  % (identity, kind, json.dumps(res, ensure_ascii=False)),
-                  file=sys.stderr)
-            conn.execute("DELETE FROM bridge_outbox WHERE id = ?", (row_id,))
+            event = json.loads(event_json)
+            if not (isinstance(event, dict)
+                    and isinstance(event.get("report_id"), str)
+                    and event["report_id"]):
+                if not isinstance(event, dict):
+                    raise ValueError("outbox event is not an object")
+                _ensure_report_id(event)
+                conn.execute(
+                    "UPDATE bridge_outbox SET event = ? WHERE id = ?",
+                    (json.dumps(event, ensure_ascii=False), row_id))
+                conn.commit()
+            res = send_activeban(event)
+            outcome = classify_activeban_response(res)
+            if outcome == "retryable":
+                raise RuntimeError(
+                    "retryable/unknown response: %s"
+                    % json.dumps(res, ensure_ascii=False)[:200])
+            if outcome == "refused":
+                print("activeban report refused (%s, %s): %s"
+                      % (identity, kind,
+                         json.dumps(res, ensure_ascii=False)),
+                      file=sys.stderr)
+            else:
+                print("activeban report (%s, %s): %s"
+                      % (identity, kind,
+                         json.dumps(res, ensure_ascii=False)),
+                      file=sys.stderr)
+                sent += 1
+            conn.execute("DELETE FROM bridge_outbox WHERE id = ?",
+                         (row_id,))
             conn.commit()
-            sent += 1
         except Exception as e:
             conn.execute(
                 "UPDATE bridge_outbox SET attempts = attempts + 1, "

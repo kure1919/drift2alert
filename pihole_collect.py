@@ -23,7 +23,9 @@
 出力 (--domain-segments): {"domains": [[domain, count, nx_count], ...]（全件）,
   "total": 合計, "nx_total": NX 合計（reply_type が無ければ null）,
   "reply_types": {FTL reply_type コード文字列: 件数}（無ければ null）、
-  "distinct_domains": ユニーク数（切り捨て前）, "truncated": 同上}
+  "distinct_domains": ユニーク数（切り捨て前）, "truncated": 同上,
+  "unnamed_total": ドメイン名が空/非文字列で domains に載せられなかった
+  件数（total / reply_types には含まれる。R103）}
   reply_type は FTL 内部コードの生値で、DNS RCODE ではない。意味が
   確定しているのは 2 = NXDOMAIN だけなので、他コードへ勝手に名前を
   付けない（呼び出し側・LLM へも生コードのまま渡す）。
@@ -355,8 +357,9 @@ def domain_domains(db, segments):
     呼び出し側が全体集計後に行う。reply_type が無い DB でも
     ドメイン別件数は測れるので例外にせず、nx 系と reply_types を
     null（不明）で返す。ドメインが空/非文字列の行はドメイン別
-    集計には入れないが、total / reply_types には数える（検知側の
-    総数との差として呼び出し側に見える形にする）。
+    集計には入れないが、total / reply_types には数え、その件数を
+    unnamed_total として明示する（R103。総数が検知値と一致しても
+    ドメイン内訳が欠けていることを呼び出し側が判別できる形）。
     """
     cleaned = _clean_segments(segments)
     from_sql, domain_expr, client_expr, has_reply, _table = \
@@ -364,6 +367,7 @@ def domain_domains(db, segments):
     counts = {}       # domain -> [count, nx]
     reply_types = {}  # str(code) -> count
     total = 0
+    unnamed_total = 0  # R103: rows with empty/non-string domain
     for conds, params in _segment_chunks(cleaned, client_expr):
         if has_reply:
             sql = ("SELECT %s, q.reply_type, COUNT(*) FROM %s "
@@ -384,6 +388,12 @@ def domain_domains(db, segments):
                 entry[0] += count
                 if has_reply and reply_type == NXDOMAIN_REPLY_TYPE:
                     entry[1] += count
+            else:
+                # Counted in total / reply_types but absent from the
+                # domain breakdown; report the missing count
+                # explicitly so a matching total cannot masquerade
+                # as a complete breakdown (R103).
+                unnamed_total += count
     ordered = sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
     truncated = len(ordered) > NX_DOMAIN_CAP
     return {
@@ -394,6 +404,7 @@ def domain_domains(db, segments):
         "reply_types": reply_types if has_reply else None,
         "distinct_domains": len(counts),
         "truncated": truncated,
+        "unnamed_total": unnamed_total,
     }
 
 

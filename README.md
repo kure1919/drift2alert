@@ -76,7 +76,19 @@ overall budget per detection run
 failure never blocks the report: a partial result is marked as such in
 `recent.nx_query` (`query_complete`, `nodes_queried`,
 `nodes_succeeded`, `budget_exhausted`), and a total failure simply
-omits the domain list. `nx_query` also records aggregation
+omits the domain list. This bounded evidence wait is explicitly
+accepted (R102): the main lane is a 30-minute batch and the NIGHT
+window ended at least an hour before detection, so waiting up to
+the per-device cap within the shared run budget does not delay
+initial response in any meaningful sense, and the report still goes
+out in the same run when the fetch fails. The existing collection
+cannot substitute for the extra query -- pairs aggregate domains
+over the whole 25-hour collection window and hourly counts have no
+domain dimension, so a night-only domain breakdown cannot be
+derived without misattributing daytime queries or adding
+per-domain hourly state to every run. No new state and no second
+report are introduced for this; the fast lane and the decoy sensor
+are separate processes and are not delayed by the wait. `nx_query` also records aggregation
 consistency separately from retrieval success (`detection_nx`,
 `nx_total`, `nx_count_delta`, `nx_count_match`): even when every
 node answers, a total that disagrees with the detection count is
@@ -96,8 +108,14 @@ the whole evidence is size-capped with any truncation recorded in
 the omitted counts. If that query fails or its budget runs out,
 the report still goes out with the state-derived evidence and the
 breakdown marked unknown (`null`, never zero or an empty list).
-Only MAC-identified devices are bridge-reported for `NIGHT`;
-unidentified night traffic stays a notification.
+Queries whose domain name could not be collected (empty/non-string
+in the FTL log) are counted explicitly as `unnamed_queries`:
+`query_complete` is true only when that count is 0, so a total that
+matches detection cannot masquerade as a complete breakdown, and
+`count_match`/`count_delta` separately state whether the retrieved
+total agrees with detection (an excess is inconsistency, not a
+lower bound). Only MAC-identified devices are bridge-reported for
+`NIGHT`; unidentified night traffic stays a notification.
 
 Notifications go to Nextcloud Talk (or stdout when unconfigured).
 Domains in notifications are defanged (`example[.]com`) so chat
@@ -111,7 +129,21 @@ failed report can no longer be silently dropped: undelivered Talk
 messages are queued verbatim in `talk_spool.jsonl` next to the state
 database and flushed first on the next run, and undelivered bridge
 events stay in a `bridge_outbox` table in the state database and are
-retried on every run until the receiver accepts them.
+retried on every run until the receiver accepts them. The response
+body decides the outcome, not the exit code (the receiver CLI exits
+normally even when refusing): `ok: true` is acceptance; `ok: false`
+with `retryable: true`, a malformed/unknown response, and transport
+failures keep the outbox row for resend; `ok: false` without
+`retryable` is a definitive refusal (protected target, cooldown) --
+terminal, logged as refused, and never counted as sent. Every
+report carries a `report_id` assigned at generation, and retries
+resend the stored JSON verbatim, so a lost ACK is recognised as the
+same report rather than a new detection. The fast lane follows the
+same contract: no suppression is recorded on a retryable/unknown
+outcome, canary report ids are derived deterministically from the
+query identity (shared with the main lane), and an NX burst's
+pending report id is persisted in `fastlane_state.json` before
+sending and cleared on a terminal outcome.
 
 ## Fast lane
 

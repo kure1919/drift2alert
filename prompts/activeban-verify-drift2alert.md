@@ -157,8 +157,12 @@ the profile does not explain, is not.
   a destination was absent that night. `recent.unique_domains` is
   the distinct count in the collected material,
   `recent.omitted_domains` / `omitted_queries` how much was left
-  out of the list, and `recent.domain_classes` the unique/query
-  totals per class. `class` is `known` (first learned before the
+  out of the list (`omitted_queries` includes
+  `recent.unnamed_queries`: queries whose domain name could not
+  be collected at all -- empty/non-string in the FTL log -- which
+  appear in no domain entry and in no class; null means that
+  count is unknown), and `recent.domain_classes` the unique/query
+  totals per class over named queries only. `class` is `known` (first learned before the
   window), `new` (first learned inside the window), or `unknown`
   (no usable learning record). "New" means first learned by this
   detector in that window, not never contacted in absolute terms;
@@ -174,18 +178,36 @@ the profile does not explain, is not.
   meanings for other codes. `reply_types_complete: false` means
   the breakdown covers only part of the material.
 - Unknown material is explicit, never zero: `domains: null`,
-  `unique_domains: null`, `domain_classes: null`, or
-  `reply_types: null` mean that part could not be collected.
+  `unique_domains: null`, `unnamed_queries: null`,
+  `domain_classes: null`, or `reply_types: null` mean that part
+  could not be collected.
   `recent.domain_query` says how the domain breakdown was
-  obtained, with the same semantics as `nx_query` above:
-  `query_complete`, `detection_queries`, `query_total`,
-  `count_delta`, `count_match` (true/false only when complete,
-  otherwise null), `truncated`, `budget_exhausted`. Treat the
-  domain list as describing the whole window only when
-  `query_complete` is true AND `count_match` is true; otherwise
-  it is a lower bound and missing patterns prove nothing.
-  `unique_domains_exact: false` likewise means the unique and
-  omitted counts are lower bounds. `evidence_truncated: true`
+  obtained: `query_complete`, `detection_queries`, `query_total`,
+  `count_delta` (`query_total - detection_queries`), `count_match`,
+  `unnamed_queries`, `truncated`, `malformed`, `budget_exhausted`.
+  Retrieval completeness and total consistency are separate facts.
+  `query_complete: true` means every node answered, nothing was
+  truncated or malformed, AND `unnamed_queries` is 0, so the named
+  breakdown covers every query. `count_match` is true/false when
+  the aggregated total is trustworthy (all nodes answered, not
+  truncated/malformed) -- including when unnamed queries make the
+  breakdown incomplete -- and null otherwise. Treat the domain
+  list as describing the whole window only when `query_complete`
+  is true AND `count_match` is true. Otherwise the material is
+  incomplete or inconsistent, and it is not automatically a lower
+  bound: `count_match: false` with a positive `count_delta` means
+  the retrieved material contains MORE queries than detection
+  counted, and a negative delta means fewer; either way it does
+  not faithfully describe the detection window, missing patterns
+  prove nothing, and present patterns may not all belong to the
+  detected traffic. `unnamed_queries` above 0 (or null) means part
+  of the night has no collectable destination name even when
+  `count_match` is true: never treat the named list as the whole
+  night. When only some nodes answered, `unnamed_queries` and the
+  domain counts cover only those nodes, so they are lower bounds
+  for the window. `unique_domains_exact: false` likewise means
+  the unique and omitted-domain counts are lower bounds (unnamed
+  or uncollected queries may add destinations). `evidence_truncated: true`
   means entries were dropped to fit the evidence size cap (the
   omitted counts include them). If the domain breakdown is null
   or partial and the volume, hour shape, past nights, and profile

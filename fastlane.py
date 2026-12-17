@@ -17,8 +17,16 @@ It keeps no baseline state. NX-burst suppression timestamps live in a
 small JSON file next to the main state DB (fastlane_state.json);
 canary suppression is shared with the main lane through the alerts
 table (see below). An event is only marked suppressed after a
-successful send, so a failed send is retried on the next run instead
-of being lost. Events whose device MAC cannot be resolved are
+terminal outcome -- accepted, or definitively refused (logged as
+refused, never counted as sent). A retryable refusal, a malformed
+or unknown response, and a transport failure record no suppression,
+so the detection is retried on the next run instead of being lost
+(R99; see drift2alert.classify_activeban_response). Retries carry
+the same report_id: canary ids are derived deterministically from
+the query identity (shared with the main lane), and an NX burst's
+pending report_id is persisted in fastlane_state.json before the
+send and cleared on a terminal outcome, so a lost ACK resends the
+same report rather than a new detection. Events whose device MAC cannot be resolved are
 skipped: enforcement is MAC-keyed, and a guessed identity must never
 be reported (see docs/integration.md).
 
@@ -87,7 +95,15 @@ def load_suppression():
 
 def save_suppression(data, now):
     # 1日より古い抑制は捨てる（ファイルが育ち続けないように）。
-    data = {k: v for k, v in data.items() if now - v < 86400}
+    # Values are suppression timestamps, except pending report_id
+    # entries (dicts with a ts) kept for same-id resend (R99).
+    def _fresh(v):
+        ts = v.get("ts", 0) if isinstance(v, dict) else v
+        try:
+            return now - ts < 86400
+        except TypeError:
+            return False
+    data = {k: v for k, v in data.items() if _fresh(v)}
     path = _state_file()
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -97,6 +113,29 @@ def save_suppression(data, now):
 
 def _suppressed(data, key, now, window):
     return now - data.get(key, 0) < window
+
+
+def _pending_key(key):
+    return "pending|" + key
+
+
+def _pending_report_id(data, key, now):
+    """report_id of an NX detection whose outcome is still unknown.
+
+    Reused only within the suppression window: after that, a fresh
+    detection is a new episode and must not inherit an id the
+    receiver may already have accepted or refused (R99).
+    """
+    entry = data.get(_pending_key(key))
+    if isinstance(entry, dict) \
+            and isinstance(entry.get("report_id"), str) \
+            and entry["report_id"]:
+        try:
+            if now - entry.get("ts", 0) < NX_SUPPRESS:
+                return entry["report_id"]
+        except TypeError:
+            pass
+    return None
 
 
 # ------------------------------------------------------------------ 同定
@@ -305,21 +344,27 @@ def find_nx_burst(pairs, info, ip_mac, suppressed, now, resolver=None):
 
 # ------------------------------------------------------------------ 送信
 
-def canary_event(mac, ip, name, domain, count):
+def canary_event(mac, ip, name, domain, count, last_seen=None):
     test_id = ""
     if domain != CANARY_DOMAIN:
         test_id = domain[: -len(CANARY_DOMAIN)].rstrip(".").split(".")[0]
-    return {"device": {"mac": mac, "ip": ip, "name": name},
+    event = {"device": {"mac": mac, "ip": ip, "name": name},
             "trigger": "canary", "reason": "canary test probe (fast lane)",
             "ttl": dw.CONFIG["activeban"]["canary_ttl_seconds"],
             "evidence": {"canary_domain": domain, "test_id": test_id,
                          "recent": {"window_seconds": WINDOW,
                                     "counts": {"queries": count}}}}
+    if last_seen is not None:
+        # Same deterministic id as the main lane for this query.
+        event["report_id"] = dw.canary_report_id(mac, domain,
+                                                 last_seen)
+    return dw._ensure_report_id(event)
 
 
-def nx_event(mac, ip, name, total, nx, top_nx=(), nx_distinct=0):
+def nx_event(mac, ip, name, total, nx, top_nx=(), nx_distinct=0,
+             report_id=None):
     ratio = round(nx / total, 4) if total else 0.0
-    return {"device": {"mac": mac, "ip": ip, "name": name},
+    event = {"device": {"mac": mac, "ip": ip, "name": name},
             "trigger": "behavior",
             "reason": ("NXDOMAIN burst (fast lane): %d NX of %d queries "
                        "in %d min (%.0f%%)"
@@ -335,6 +380,9 @@ def nx_event(mac, ip, name, total, nx, top_nx=(), nx_distinct=0):
                          "baseline": None,
                          "baseline_note": "fast lane: short window, "
                                           "no baseline attached"}}
+    if report_id:
+        event["report_id"] = report_id
+    return dw._ensure_report_id(event)
 
 
 def run(now, dry_run=False):
@@ -359,7 +407,8 @@ def run(now, dry_run=False):
             if _canary_reported(mac, domain, last_seen, now):
                 continue
             jobs.append((None,
-                         canary_event(mac, ip, name, domain, count),
+                         canary_event(mac, ip, name, domain, count,
+                                      last_seen=last_seen),
                          (mac, domain, last_seen)))
     if "NX_SPIKE" in cfg["report_kinds"]:
         for mac, ip, name, total, nx, top_nx, nx_distinct in find_nx_burst(
@@ -375,20 +424,57 @@ def run(now, dry_run=False):
                   % json.dumps(event, ensure_ascii=False), file=sys.stderr)
             sent += 1
             continue
+        if key is not None:
+            # Persist the pending report_id before sending (R99):
+            # if the ACK is lost or this process dies, the retry of
+            # the same detection resends the same id. Canary ids
+            # are deterministic from the query, so they need no
+            # pending entry.
+            pending = _pending_report_id(suppressed, key, now)
+            if pending:
+                event["report_id"] = pending
+            suppressed[_pending_key(key)] = {
+                "report_id": event["report_id"], "ts": now}
+            try:
+                save_suppression(suppressed, now)
+            except OSError as e:
+                # Persistence is best-effort here: failing to record
+                # the pending id must not block the report itself.
+                print("fastlane: pending report_id save failed (%s); "
+                      "sending anyway" % e, file=sys.stderr)
         try:
             res = dw.send_activeban(event)
         except Exception as e:
-            # 抑制を記録しないので、次回実行で再試行される。
+            # Transport failure / unknown outcome: record no
+            # suppression, so the next run retries (same id).
             print("fastlane: send failed (%s): %s" % (label, e),
+                  file=sys.stderr)
+            continue
+        outcome = dw.classify_activeban_response(res)
+        if outcome == "retryable":
+            # Retryable refusal or malformed/unknown response:
+            # not delivered, no suppression recorded (R99).
+            print("fastlane: send failed (%s): retryable/unknown "
+                  "response: %s"
+                  % (label, json.dumps(res, ensure_ascii=False)[:200]),
+                  file=sys.stderr)
+            continue
+        # Terminal outcome: suppression is recorded for both, but
+        # a definitive refusal is logged as refused and is not
+        # counted as sent.
+        if canary is not None:
+            _record_canary(canary[0], canary[1], canary[2], now)
+        if key is not None:
+            suppressed[key] = now
+            suppressed.pop(_pending_key(key), None)
+        if outcome == "refused":
+            print("fastlane report refused (%s): %s"
+                  % (label, json.dumps(res, ensure_ascii=False)),
                   file=sys.stderr)
             continue
         print("fastlane report (%s): %s"
               % (label, json.dumps(res, ensure_ascii=False)),
               file=sys.stderr)
-        if canary is not None:
-            _record_canary(canary[0], canary[1], canary[2], now)
-        if key is not None:
-            suppressed[key] = now
         sent += 1
     if not dry_run:
         save_suppression(suppressed, now)
