@@ -7,7 +7,11 @@ lane keeps the bridge_outbox row, fastlane records no suppression
 -- and retries resend the same report_id. A definitive refusal is
 terminal but never counted as sent. Covers NIGHT outbox rows, a
 legacy row without report_id, fastlane canary + NX burst, and
-ACK-loss resend with the same id.
+ACK-loss resend with the same id. Follow-up R99-1/R99-2: a real
+activeban daemon whose state commit is unconfirmed must answer
+retryable (outbox row kept, fastlane unsuppressed, same report_id
+accepted after recovery), and the fastlane pending id's reuse
+window is measured from first generation, not latest resend.
 
 R103: NIGHT evidence names its missing-domain count
 (unnamed_queries). A matching total with unnamed queries is not
@@ -337,6 +341,148 @@ check("fastlane malformed response records no suppression, same id",
       and canary_alerts() == 0
       and [e["report_id"] for e in fl_sent
            if e["trigger"] == "behavior"] == nx_pending)
+
+# ------------------------------------------- R99-2 pending id window
+# Continuous failure: same id inside the first hour, ts pinned at
+# first generation; at 1h a fresh detection gets a new id.
+reset_fastlane()
+fl_sent.clear()
+fl.dw.send_activeban = lambda e: (
+    fl_sent.append(dict(e)),
+    {"ok": False, "retryable": True, "error": "state save failed"})[1]
+for offset in (0, 1800, 3599):
+    fl.run(NOW + offset)
+nx_ids = [e["report_id"] for e in fl_sent
+          if e["trigger"] == "behavior"]
+pend = suppression().get("pending|nx|" + NX_MAC, {})
+check("R99-2 resends keep id and first-generation ts within 1h",
+      len(nx_ids) == 3 and len(set(nx_ids)) == 1
+      and pend.get("report_id") == nx_ids[0]
+      and pend.get("ts") == NOW
+      and "nx|" + NX_MAC not in suppression())
+fl_sent.clear()
+fl.run(NOW + 3600)
+nx_ids2 = [e["report_id"] for e in fl_sent
+           if e["trigger"] == "behavior"]
+pend = suppression().get("pending|nx|" + NX_MAC, {})
+check("R99-2 detection at 1h gets a new pending id and ts",
+      len(nx_ids2) == 1 and nx_ids2[0] != nx_ids[0]
+      and pend.get("report_id") == nx_ids2[0]
+      and pend.get("ts") == NOW + 3600)
+# Duplicate (receiver already accepted, ACK was lost) is terminal:
+# suppression recorded as before, pending cleared.
+fl_sent.clear()
+fl.dw.send_activeban = lambda e: (
+    fl_sent.append(dict(e)),
+    {"ok": True, "duplicate": True, "retryable": False})[1]
+fl.run(NOW + 3900)
+supp = suppression()
+check("R99-2 duplicate answer suppresses and clears pending",
+      [e["report_id"] for e in fl_sent if e["trigger"] == "behavior"]
+          == nx_ids2
+      and supp.get("nx|" + NX_MAC) == NOW + 3900
+      and "pending|nx|" + NX_MAC not in supp)
+
+# --------------------------------- R99-1 real daemon, halted state
+# Cross-repo contract: only the transport is stubbed; the response
+# comes from an actual activeban Daemon with an unconfirmed state
+# commit. Skipped (not failed) when no activeban checkout is near.
+_ab_candidates = [
+    os.environ.get("ACTIVEBAN_REPO", ""),
+    os.path.join(os.path.dirname(LL), "activeban-oss"),
+    os.path.expanduser("~/workspace/activeban-oss"),
+]
+_ab_dir = next((p for p in _ab_candidates
+                if p and os.path.exists(os.path.join(p, "activeban.py"))),
+               None)
+if _ab_dir is None:
+    print("SKIP R99-1 real-daemon checks (no activeban checkout)")
+else:
+    sys.path.insert(0, _ab_dir)
+    _spec = importlib.util.spec_from_file_location(
+        "activeban_r99", os.path.join(_ab_dir, "activeban.py"))
+    ab = importlib.util.module_from_spec(_spec)
+    sys.modules["activeban_r99"] = ab
+    _spec.loader.exec_module(ab)
+    _ab_tmp = tempfile.mkdtemp()
+    ab.STATE_PATH = os.path.join(_ab_tmp, "state.json")
+    ab.LOG_PATH = os.path.join(_ab_tmp, "activeban.log")
+    ab.SPOOL_PATH = os.path.join(_ab_tmp, "spool.jsonl")
+    ab.NC_CONF = os.path.join(_ab_tmp, "no-nc.json")
+    ab.NOTE_PATH = os.path.join(_ab_tmp, "no-note.txt")
+    _neigh = os.path.join(_ab_tmp, "neigh.txt")
+    with open(_neigh, "w") as f:
+        f.write("192.168.10.1 dev br-lan.10 lladdr "
+                "aa:bb:cc:dd:ee:50 REACHABLE\n")
+    daemon = ab.Daemon({
+        "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
+        "default_ttl_seconds": 21600, "min_ttl_seconds": 60,
+        "max_ttl_seconds": 604800, "do_not_block": [],
+        "detectors": {"qdetect": "drift2alert"},
+        "trigger_classes": {"canary": "test", "behavior": "normal",
+                            "night": "normal"},
+        "executors": {"pihole": {"enabled": True,
+                                 "command": "/bin/true",
+                                 "release_unowned": True}},
+        "collector": {"neigh_path": _neigh,
+                      "interfaces": {"br-lan.10": ["192.168.10.0/24"]},
+                      "freshness_seconds": 900,
+                      "allowed_cidrs": ["192.168.10.0/24"],
+                      "static_protected_ips": ["192.168.10.1"]},
+    })
+    _saved_state = json.dumps(daemon.state.data)
+    with open(ab.STATE_PATH, "w") as f:
+        f.write("{corrupt")
+    daemon._halted = True
+
+    def daemon_send(event):
+        msg = dict(event)
+        msg["cmd"] = "report"
+        return daemon.handle("machine", msg,
+                             detector_id="drift2alert")
+
+    halted_event = {
+        "device": {"mac": "AA:BB:CC:DD:EE:01", "ip": IP1,
+                   "name": "sensor"},
+        "trigger": "night", "reason": "night deviation",
+        "ttl": 21600, "report_id": "rpt-night-halted",
+        "evidence": {}}
+    queue_row(halted_event)
+    dw.send_activeban = daemon_send
+    try:
+        halted_flush = dw.flush_bridge_outbox(conn)
+    finally:
+        dw.send_activeban = orig_send
+    rows = outbox_rows()
+    check("R99-1 halted daemon: outbox row kept, nothing banned",
+          halted_flush == (0, 1) and len(rows) == 1
+          and json.loads(rows[0][0]) == halted_event
+          and daemon.state.data["bans"] == {})
+
+    reset_fastlane()
+    fl_sent.clear()
+    fl.dw.send_activeban = lambda e: (fl_sent.append(dict(e)),
+                                      daemon_send(e))[1]
+    fl.run(NOW)
+    supp = suppression()
+    check("R99-1 halted daemon: fastlane records no suppression",
+          len(fl_sent) == 2
+          and "nx|" + NX_MAC not in supp
+          and "pending|nx|" + NX_MAC in supp
+          and canary_alerts() == 0)
+
+    # State confirmed again: the same report_id is accepted.
+    with open(ab.STATE_PATH, "w") as f:
+        f.write(_saved_state)
+    dw.send_activeban = daemon_send
+    try:
+        recovered_flush = dw.flush_bridge_outbox(conn)
+    finally:
+        dw.send_activeban = orig_send
+    check("R99-1 recovered daemon accepts same report_id",
+          recovered_flush == (1, 0) and outbox_rows() == []
+          and not daemon._halted
+          and "AA:BB:CC:DD:EE:01" in daemon.state.data["bans"])
 
 # --------------------------------------------------------- R103
 db = sqlite3.connect(":memory:")

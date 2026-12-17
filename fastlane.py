@@ -120,20 +120,25 @@ def _pending_key(key):
 
 
 def _pending_report_id(data, key, now):
-    """report_id of an NX detection whose outcome is still unknown.
+    """(report_id, first_generated_ts) of an NX detection whose
+    outcome is still unknown, or None.
 
-    Reused only within the suppression window: after that, a fresh
-    detection is a new episode and must not inherit an id the
-    receiver may already have accepted or refused (R99).
+    Reused only within the suppression window measured from the
+    first generation: after that, a fresh detection is a new
+    episode and must not inherit an id the receiver may already
+    have accepted or refused (R99). The ts is the generation time
+    and must not be refreshed on resend, or a failure lasting
+    longer than the window would keep the stale id alive
+    indefinitely (R99-2).
     """
     entry = data.get(_pending_key(key))
     if isinstance(entry, dict) \
             and isinstance(entry.get("report_id"), str) \
             and entry["report_id"]:
         try:
-            if now - entry.get("ts", 0) < NX_SUPPRESS:
-                return entry["report_id"]
-        except TypeError:
+            if now - entry["ts"] < NX_SUPPRESS:
+                return entry["report_id"], entry["ts"]
+        except (KeyError, TypeError):
             pass
     return None
 
@@ -432,9 +437,13 @@ def run(now, dry_run=False):
             # pending entry.
             pending = _pending_report_id(suppressed, key, now)
             if pending:
-                event["report_id"] = pending
+                event["report_id"] = pending[0]
+            # ts stays at first generation on resend (R99-2): the
+            # reuse window is measured from when the id was made,
+            # not from the latest retry.
             suppressed[_pending_key(key)] = {
-                "report_id": event["report_id"], "ts": now}
+                "report_id": event["report_id"],
+                "ts": pending[1] if pending else now}
             try:
                 save_suppression(suppressed, now)
             except OSError as e:
