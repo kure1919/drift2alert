@@ -41,9 +41,12 @@
                         正常な端末向け。他の検知（NX / 夜間）は効いたまま。
        activeban        activeban への橋渡し設定（任意・既定は無効）。
                         enabled / ssh_host / ssh_key / report_kinds
-                        （既定 ["NX_SPIKE"]）/ ttl_seconds / canary /
-                        nx_evidence_timeout_seconds（NX 判断材料の
-                        追加クエリの端末ごとの上限秒、既定 15）/
+                        （既定 ["NX_SPIKE", "NIGHT"]。NIGHT は
+                        trigger "night" で report する）/
+                        ttl_seconds / canary /
+                        nx_evidence_timeout_seconds（NX / NIGHT
+                        判断材料の追加クエリの端末ごとの上限秒、
+                        既定 15）/
                         nx_evidence_total_timeout_seconds（同追加
                         クエリの一回の検知処理全体での上限秒、既定 60。
                         予算切れの端末は従来 evidence で report する）。
@@ -353,13 +356,18 @@ def _activeban_config(ab):
         "ssh_key": ab.get("ssh_key", ""),
         # テスト/同一ホスト用に ssh の代わりのコマンド列を指定できる。
         "command": ab.get("command"),
-        "report_kinds": list(ab.get("report_kinds", ["NX_SPIKE"])),
+        # 既定で BAN 対象にするのは定量逸脱の NX_SPIKE と NIGHT。
+        # 設定で明示した report_kinds が常に優先する（既存 config に
+        # NIGHT が無ければ、足すまで夜間逸脱は通知のみのまま）。
+        "report_kinds": list(ab.get("report_kinds",
+                                    ["NX_SPIKE", "NIGHT"])),
         "ttl_seconds": int(ab.get("ttl_seconds", 21600)),
         "canary": bool(ab.get("canary", True)),
         "canary_ttl_seconds": int(ab.get("canary_ttl_seconds", 300)),
-        # NX_SPIKE の判断材料（top_nx_domains 等）を検知時に FTL へ
-        # 追加クエリする際のノード単位タイムアウト秒。失敗しても
+        # NX_SPIKE / NIGHT の判断材料（ドメイン別件数等）を検知時に
+        # FTL へ追加クエリする際のノード単位タイムアウト秒。失敗しても
         # REPORT 自体は既存 evidence で送る（BAN 発火を妨げない）。
+        # キー名は NX 由来のまま両方に共用する（新しい設定は増やさない）。
         "nx_evidence_timeout_seconds": max(
             1, int(ab.get("nx_evidence_timeout_seconds", 15))),
         # 上記追加クエリの一回の検知処理（queue_bridge_events 1回）
@@ -415,8 +423,9 @@ def collect(node, start, end):
     return json.loads(p.stdout.decode("utf-8"))
 
 
-def collect_nx(node, segments, timeout):
-    """ssh 経由でノード上の FTL DB に NX ドメイン別件数を問い合わせる。
+def _collect_segments(node, segments, timeout, flag, label):
+    """ssh 経由で collector の区間集計モード（--nx-segments /
+    --domain-segments）を実行する。
 
     segments は帰属区間 [[client, start, end], ...]（検知時の帰属記録
     由来）。通常収集と違い短いタイムアウトを必須とし、失敗は例外に
@@ -425,7 +434,7 @@ def collect_nx(node, segments, timeout):
     remote = [
         "python3", "-",
         "--db", CONFIG["ftl_db"],
-        "--nx-segments", json.dumps(segments),
+        flag, json.dumps(segments),
     ]
     if CONFIG["use_sudo"]:
         remote = ["sudo", "-n"] + remote
@@ -436,9 +445,21 @@ def collect_nx(node, segments, timeout):
     p = subprocess.run(cmd, input=src, capture_output=True, timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError(
-            "nx collect failed on %s: %s"
-            % (node, p.stderr.decode("utf-8", "replace")[:500]))
+            "%s collect failed on %s: %s"
+            % (label, node, p.stderr.decode("utf-8", "replace")[:500]))
     return json.loads(p.stdout.decode("utf-8"))
+
+
+def collect_nx(node, segments, timeout):
+    """ノード上の FTL DB に NX ドメイン別件数を問い合わせる。"""
+    return _collect_segments(node, segments, timeout,
+                             "--nx-segments", "nx")
+
+
+def collect_domains(node, segments, timeout):
+    """ノード上の FTL DB に全ドメイン別件数+reply_type 別を問い合わせる。"""
+    return _collect_segments(node, segments, timeout,
+                             "--domain-segments", "domain")
 
 
 # ---------------------------------------------------------------- state
@@ -1986,8 +2007,12 @@ def _device_for_identity(conn, identity):
     """identity から activeban の device {mac, ip, name} を組み立てる。"""
     if identity.startswith("mac:"):
         mac = identity[4:].upper()
+        # ip_mac の mac は小文字で記録されるため大文字小文字を問わない
+        # （履歴側の照合と同じ形。ここが素の等号だと現在行に当たらず、
+        # 履歴が無い端末では ip が常に None になる）。
         row = conn.execute(
-            "SELECT ip FROM ip_mac WHERE mac = ? ORDER BY last_seen DESC LIMIT 1",
+            "SELECT ip FROM ip_mac WHERE upper(mac) = ? "
+            "ORDER BY last_seen DESC LIMIT 1",
             (mac,),
         ).fetchone()
         if not row:
@@ -2057,18 +2082,18 @@ def _recent_nx(conn, identity, now):
     }
 
 
-def _nx_attribution(conn, identity, start, end):
-    """検知窓 [start, end) の帰属区間と、比較可能な検知時 NX 件数を返す。
+def _attribution(conn, identity, start, end):
+    """検知窓 [start, end) の帰属区間と、比較可能な検知時件数を返す。
 
-    戻り値: (segments, detection_nx)。segments は
-    [client, seg_start, seg_end] の列、detection_nx はその区間を
-    作ったのと同じ (client, hour) 行の nx 合計（R38）。追加クエリの
-    集計 nx_total と同じ時間窓・同じ帰属・同じ重複除外（(client,
-    hour) 単位で一意化し、区間は client ごとに併合して重なりを
-    無くす）で比較できるのはこの値で、recent.counts.nx と一致する
-    のが通常だが、比較の根拠は区間を作った行そのものに置く。
+    戻り値: (segments, detection_queries, detection_nx)。segments は
+    [client, seg_start, seg_end] の列、detection_* はその区間を
+    作ったのと同じ (client, hour) 行の合計（R38）。追加クエリの
+    集計 total / nx_total と同じ時間窓・同じ帰属・同じ重複除外
+    （(client, hour) 単位で一意化し、区間は client ごとに併合して
+    重なりを無くす）で比較できるのはこの値で、recent.counts と
+    一致するのが通常だが、比較の根拠は区間を作った行そのものに置く。
 
-    NX_SPIKE 検知（check_nx_spike / _series_sums）が数えたのは
+    検知（check_nx_spike / check_night / _series_sums）が数えたのは
     start <= hour < end の時間バケットで、その帰属は
     _id_hourly_series と同じ規則で決まる:
       - lease-feed 有効時: id_hourly の確定記録だけ
@@ -2078,13 +2103,14 @@ def _nx_attribution(conn, identity, start, end):
     交わりを区間とする。現在の MAC/IP 対応で過去ログを引き直す
     ことはしない（IP 再割当で別端末のクエリが混入するため）。
     """
-    rows = {}  # (client, hour) -> nx（重複行があっても二重に数えない）
+    rows = {}  # (client, hour) -> (count, nx)（重複行は二重に数えない）
     if CONFIG["lease_feed"]["enabled"]:
-        for client, hour, nx in conn.execute(
-                "SELECT client, hour, nx FROM id_hourly "
+        for client, hour, count, nx in conn.execute(
+                "SELECT client, hour, count, nx FROM id_hourly "
                 "WHERE identity = ? AND hour >= ? AND hour < ?",
                 (identity, start, end)):
-            rows.setdefault((client, hour), int(nx or 0))
+            rows.setdefault((client, hour),
+                            (int(count or 0), int(nx or 0)))
     else:
         fixed = {}
         try:
@@ -2095,8 +2121,8 @@ def _nx_attribution(conn, identity, start, end):
         except Exception:
             fixed = {}
         cache = {}
-        for client, hour, nx in conn.execute(
-                "SELECT client, hour, nx FROM hourly "
+        for client, hour, count, nx in conn.execute(
+                "SELECT client, hour, count, nx FROM hourly "
                 "WHERE hour >= ? AND hour < ?", (start, end)):
             ident = fixed.get((client, hour))
             if ident is None:
@@ -2105,13 +2131,16 @@ def _nx_attribution(conn, identity, start, end):
                     ident = _identity_at(conn, client, hour)
                     cache[(client, hour)] = ident
             if ident == identity:
-                rows.setdefault((client, hour), int(nx or 0))
+                rows.setdefault((client, hour),
+                                (int(count or 0), int(nx or 0)))
     per_client = {}
+    detection_queries = 0
     detection_nx = 0
-    for (client, hour), nx in rows.items():
+    for (client, hour), (count, nx) in rows.items():
         seg = (max(hour, start), min(hour + HOUR, end))
         if seg[1] > seg[0]:
             per_client.setdefault(client, []).append(seg)
+            detection_queries += count
             detection_nx += nx
     segments = []
     for client in sorted(per_client):
@@ -2122,6 +2151,13 @@ def _nx_attribution(conn, identity, start, end):
             else:
                 merged.append([seg_start, seg_end])
         segments.extend([client, s, e] for s, e in merged)
+    return segments, detection_queries, detection_nx
+
+
+def _nx_attribution(conn, identity, start, end):
+    """_attribution の (segments, detection_nx) だけを返す形。"""
+    segments, _queries, detection_nx = _attribution(
+        conn, identity, start, end)
     return segments, detection_nx
 
 
@@ -2300,11 +2336,467 @@ def fetch_nx_evidence(conn, identity, now, fetch=None, nodes=None,
     return agg
 
 
+
+# ---------------------------------------------------------------- NIGHT 証跡
+# NIGHT は NX_SPIKE と同じ REPORT 経路（bridge_outbox -> activeban
+# report、trigger "night"、trigger_class は policy 側で normal）で
+# BAN 対象にする。新しい執行経路は作らない。MAC 同定済み identity
+# だけを橋渡しし、未同定（unresolved / 旧 IP identity）は通知のみ。
+# ドメイン別件数は state に無い（id_pairs は収集窓の集約）ため、
+# NX と同じく検知時の帰属区間で FTL へ追加クエリする。取得失敗・
+# 予算切れでも REPORT は止めず、取れなかった項目は null（不明）と
+# 明示する。空リストや 0 で「無かった」ことにしない。
+NIGHT_EVIDENCE_DOMAIN_LIMIT = 30   # evidence に載せるドメイン数の上限
+NIGHT_EVIDENCE_NEW_RESERVE = 10    # うち新規/不明宛先に確保する枠
+# evidence 全体の上限。activeban 側の観測 evidence 上限（16384
+# バイト）を超えると evidence ごと切り捨てられて LLM 自動解除が
+# 保留になるため、それより十分小さい値で自前に収める。
+NIGHT_EVIDENCE_MAX_BYTES = 12000
+NIGHT_EVIDENCE_DOMAIN_MAX_CHARS = 253  # FQDN の最大長
+
+
+def _sanitize_untrusted(text, limit):
+    """信頼できない文字列（ドメイン名等）を evidence 用に整える。
+
+    制御文字・双方向制御文字は置換し、長さは limit で切る。戻り値は
+    (整えた文字列, 切ったか, 元の長さ)。ドメイン名は攻撃者が選べる
+    文字列であり、指示文として読ませない前提はプロンプト側でも
+    明示するが、表示・ログを壊す文字はここで落とす。
+    """
+    raw = text if isinstance(text, str) else str(text)
+    cleaned = "".join(
+        ch if (ch >= " " and ch != "\x7f"
+               and ch not in "\u202a\u202b\u202c\u202d\u202e"
+                             "\u2066\u2067\u2068\u2069")
+        else "\ufffd"
+        for ch in raw)
+    if len(cleaned) > limit:
+        return cleaned[:limit], True, len(raw)
+    return cleaned, False, len(raw)
+
+
+def _night_evidence_window(now):
+    """直近に終わった夜間窓 (date, start, end)。検知は 06:00 以降に
+    当日 00:00–05:00 を見る（check_night）ので、06:00 前に呼ばれた
+    場合は前日の窓を指す。"""
+    now_jst = datetime.fromtimestamp(now, JST)
+    day = now_jst.date()
+    if now_jst.hour < 6:
+        day = day - timedelta(days=1)
+    start, end = _night_window(day)
+    return day, start, end
+
+
+def _night_recent(conn, identity, now):
+    """NIGHT 用 recent の state 由来部分（検知と同じ系列で再計算）。
+
+    ドメイン別内訳はここでは null（不明）のままにし、fetch_night_
+    evidence が取れた分だけ埋める。過去夜間は check_night と同じ
+    サンプル規則（その日に活動があった夜だけ、直近14夜）で列挙する。
+    """
+    day, start, end = _night_evidence_window(now)
+    per = _id_hourly_series(conn).get(identity, {})
+    last, last_nx = _series_sums(per, start, end)
+    hourly = []
+    for h in range(5):
+        hour_start = start + h * HOUR
+        count, nx = per.get(hour_start, [0, 0])
+        hourly.append({
+            "hour_start": hour_start,
+            "hour_local": "%02d:00" % h,
+            "queries": count,
+            "nx": nx,
+        })
+    past = []
+    for i in range(1, 15):
+        past_day = day - timedelta(days=i)
+        s, e = _night_window(past_day)
+        cnt, _nx = _series_sums(per, s, e)
+        day_total, _ = _series_sums(per, s, s + DAY)
+        if day_total > 0:
+            past.append({"date": past_day.isoformat(), "queries": cnt})
+    past.reverse()  # 古い順
+    past_counts = [p["queries"] for p in past]
+    past_max = max(past_counts) if past_counts else None
+    return {
+        "kind": "NIGHT",
+        "detected_at": now,
+        "detected_at_jst": datetime.fromtimestamp(now, JST).isoformat(),
+        "timezone": "Asia/Tokyo",
+        "window_start": start,
+        "window_end": end,
+        "window_seconds": end - start,
+        "window_local": "%s 00:00-05:00 JST" % day.isoformat(),
+        "counts": {"queries": last, "nx": last_nx},
+        "nx_ratio": round(last_nx / last, 4) if last else None,
+        "hourly": hourly,
+        "hourly_granularity_seconds": HOUR,
+        "past_nights": past,
+        "sample_nights": len(past),
+        "nights_considered": 14,
+        "past_max": past_max,
+        "past_median": _median(past_counts) if past_counts else None,
+        # 過去最大が 0 の夜は倍率が定義できない。無限大や大きな数で
+        # 偽らず null（不明）にする。
+        "ratio_to_past_max": (round(last / past_max, 3)
+                              if past_max else None),
+        "threshold": {"min_count": NIGHT_MIN_COUNT,
+                      "factor": NIGHT_FACTOR,
+                      "min_nights": NIGHT_MIN_NIGHTS},
+        # 以下は FTL 追加クエリで埋める。取れなければ null のまま
+        # （不明）。0 や空リストで「無かった」ことにしない。
+        "domains": None,
+        "listed_domains": None,
+        "unique_domains": None,
+        "unique_domains_exact": False,
+        "omitted_domains": None,
+        "omitted_queries": None,
+        "domain_classes": None,
+        "reply_types": None,
+        "reply_types_complete": False,
+        "evidence_truncated": False,
+        "domain_query": None,
+    }
+
+
+def _night_domain_classes(conn, identity, domains, start, end):
+    """ドメイン -> (class, first_seen) を学習前ベースラインで分類する。
+
+    class は known（窓開始より前に学習済み）/ new（窓の中で初めて
+    学習）/ unknown（id_pairs に無い、または first_seen が窓終了後で
+    帰属と矛盾する）。「new」は絶対に初めてではなく drift2alert が
+    窓の中で初めて学習したという意味で、保持期間切れ・帰属境界で
+    学習されなかった宛先は unknown に落ちる。
+    """
+    first_seen = {}
+    domain_list = list(domains)
+    for i in range(0, len(domain_list), 500):
+        chunk = domain_list[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        for domain, fs in conn.execute(
+                "SELECT domain, first_seen FROM id_pairs "
+                "WHERE identity = ? AND domain IN (%s)" % marks,
+                [identity] + chunk):
+            first_seen[domain] = fs
+    out = {}
+    for domain in domain_list:
+        fs = first_seen.get(domain)
+        if fs is None or fs >= end:
+            out[domain] = ("unknown", fs if fs is not None else None)
+        elif fs < start:
+            out[domain] = ("known", fs)
+        else:
+            out[domain] = ("new", fs)
+    return out
+
+
+def _select_night_domains(entries):
+    """載せるドメインを選ぶ。上位枠＋新規/不明の確保枠＋埋め戻し。
+
+    entries は {domain, queries, nx, class, first_seen} の列（全件）。
+    件数上位だけだと、既知宛先の洪水に新規宛先が押し出されて
+    「何が新しく現れたか」が LLM から見えなくなるため、新規
+    （次いで不明）宛先に確保枠を持つ。確保枠が余れば上位の続きで
+    埋める。各 entry に selection（top / reserve / fill）を付ける。
+    """
+    ordered = sorted(entries, key=lambda e: (-e["queries"], e["domain"]))
+    limit = NIGHT_EVIDENCE_DOMAIN_LIMIT
+    reserve = NIGHT_EVIDENCE_NEW_RESERVE
+    selected = []
+    chosen = set()
+    for entry in ordered[:max(0, limit - reserve)]:
+        entry = dict(entry, selection="top")
+        selected.append(entry)
+        chosen.add(entry["domain"])
+    reserve_pool = [e for e in ordered if e["domain"] not in chosen
+                    and e["class"] in ("new", "unknown")]
+    # 新規を不明より先に確保する（件数順は各クラス内で保つ）。
+    reserve_pool.sort(key=lambda e: (0 if e["class"] == "new" else 1,
+                                     -e["queries"], e["domain"]))
+    for entry in reserve_pool[:reserve]:
+        entry = dict(entry, selection="reserve")
+        selected.append(entry)
+        chosen.add(entry["domain"])
+    for entry in ordered:
+        if len(selected) >= limit:
+            break
+        if entry["domain"] in chosen:
+            continue
+        selected.append(dict(entry, selection="fill"))
+        chosen.add(entry["domain"])
+    # 表示順は件数降順（同数はドメイン名順）で決定的にする。
+    selected.sort(key=lambda e: (-e["queries"], e["domain"]))
+    return selected
+
+
+def _aggregate_domain_results(results):
+    """ノード別ドメイン集計を全体集計する（NX 版と同じ考え方）。
+
+    distinct はドメイン集合の和集合、上位抽出は全体集計後に行う。
+    reply_type を持たないノードが混ざる場合、ドメイン別 nx は
+    不明（None）として扱い、0 で偽らない。reply_types は応答した
+    うち reply_type を持つノード分の合計で、完全かどうかは
+    _reply_types_complete で別に示す。
+    """
+    counts = {}  # domain -> [queries, nx]
+    truncated = False
+    malformed = False
+    total = 0
+    reply_types = {}
+    reply_nodes = 0
+    for data in results:
+        if not isinstance(data, dict):
+            raise ValueError("domain collect response is not an object")
+        truncated = truncated or bool(data.get("truncated"))
+        listed = 0
+        for item in data.get("domains") or []:
+            try:
+                domain, count, nx = item[0], int(item[1]), int(item[2])
+            except (TypeError, ValueError, IndexError):
+                malformed = True
+                continue
+            if not isinstance(domain, str) or not domain or count < 0:
+                malformed = True
+                continue
+            entry = counts.setdefault(domain, [0, 0])
+            entry[0] += count
+            entry[1] += max(0, nx)
+            listed += count
+        node_total = data.get("total")
+        if isinstance(node_total, bool) \
+                or not isinstance(node_total, int) \
+                or node_total < listed:
+            node_total = listed
+            malformed = True
+        total += node_total
+        node_reply = data.get("reply_types")
+        if isinstance(node_reply, dict):
+            reply_nodes += 1
+            for code, count in node_reply.items():
+                try:
+                    reply_types[str(code)] = \
+                        reply_types.get(str(code), 0) + int(count)
+                except (TypeError, ValueError):
+                    malformed = True
+    return {
+        "_counts": counts,
+        "_total": total,
+        "_truncated": truncated,
+        "_malformed": malformed,
+        "_reply_types": reply_types if reply_nodes else None,
+        "_reply_types_complete": reply_nodes == len(results),
+        "_nx_known": reply_nodes == len(results),
+    }
+
+
+def fetch_night_evidence(conn, identity, now, start, end, fetch=None,
+                         nodes=None, timeout=None, deadline=None):
+    """NIGHT のドメイン別内訳を検知時 FTL 追加クエリで取得する。
+
+    検知と同じ夜間窓・同じ帰属区間（_attribution）で各ノードへ
+    問い合わせる。例外は投げない: 追加クエリの失敗で REPORT
+    （＝BAN 発火）を妨げない。全滅・帰属区間なし・予算切れの場合は
+    domain_query の状態だけを返し、ドメイン内訳は recent 側の
+    null（不明）のままにする。部分成功では取れた分を載せ、
+    query_complete=false と明示する（不完全な集計を完全と偽らない）。
+    取得成功と集計整合（検知総数との一致）は NX 版と同じく分けて
+    記録する。
+    """
+    if timeout is None:
+        timeout = CONFIG["activeban"].get(
+            "nx_evidence_timeout_seconds", 15)
+    timeout = max(0.1, float(timeout))
+    status = {
+        "query_complete": False,
+        "nodes_queried": 0,
+        "nodes_succeeded": 0,
+        "window_start": start,
+        "window_end": end,
+        "attributed_clients": 0,
+        "segments": 0,
+        "truncated": False,
+        "malformed": False,
+        "detection_queries": None,
+        "query_total": None,
+        "count_delta": None,
+        "count_match": None,
+        "budget_exhausted": False,
+    }
+    if deadline is not None and time.monotonic() >= deadline:
+        status["budget_exhausted"] = True
+        return {"domain_query": status}
+    try:
+        segments, detection_queries, _detection_nx = _attribution(
+            conn, identity, start, end)
+    except Exception as e:
+        print("night evidence: attribution lookup failed (%s); "
+              "reporting without domain breakdown" % e,
+              file=sys.stderr)
+        return {"domain_query": status}
+    status["detection_queries"] = detection_queries
+    status["attributed_clients"] = len({s[0] for s in segments})
+    status["segments"] = len(segments)
+    if nodes is None:
+        nodes = list(CONFIG["nodes"])
+    if not segments or not nodes:
+        return {"domain_query": status}
+    effective = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status["budget_exhausted"] = True
+            return {"domain_query": status}
+        effective = min(timeout, remaining)
+    if fetch is None:
+        def fetch(node, segs):
+            return collect_domains(node, segs, effective)
+    status["nodes_queried"] = len(nodes)
+    results = []
+    ex = ThreadPoolExecutor(max_workers=max(1, len(nodes)))
+    try:
+        futures = {ex.submit(fetch, node, segments): node
+                   for node in nodes}
+        done, pending = _futures_wait(list(futures), timeout=effective)
+        for fut in done:
+            try:
+                data = fut.result()
+                if not isinstance(data, dict) \
+                        or not isinstance(data.get("domains"), list):
+                    raise ValueError("malformed domain collect response")
+                results.append(data)
+            except Exception as e:
+                print("night evidence: query failed on %s (%s); "
+                      "continuing with partial evidence"
+                      % (futures[fut], e), file=sys.stderr)
+        if pending and effective < timeout:
+            status["budget_exhausted"] = True
+        for fut in pending:
+            print("night evidence: query timed out on %s after %gs; "
+                  "continuing with partial evidence"
+                  % (futures[fut], effective), file=sys.stderr)
+    finally:
+        ex.shutdown(wait=False)
+    status["nodes_succeeded"] = len(results)
+    if not results:
+        return {"domain_query": status}
+    try:
+        agg = _aggregate_domain_results(results)
+        counts = agg.pop("_counts")
+        classes = _night_domain_classes(
+            conn, identity, counts.keys(), start, end)
+    except Exception as e:
+        print("night evidence: aggregation failed (%s); "
+              "reporting without domain breakdown" % e,
+              file=sys.stderr)
+        status["nodes_succeeded"] = 0
+        return {"domain_query": status}
+    status["truncated"] = agg.pop("_truncated")
+    status["malformed"] = agg.pop("_malformed")
+    status["query_total"] = agg.pop("_total")
+    reply_types = agg.pop("_reply_types")
+    reply_complete = agg.pop("_reply_types_complete")
+    nx_known = agg.pop("_nx_known")
+    status["count_delta"] = status["query_total"] - detection_queries
+    status["query_complete"] = (
+        status["nodes_succeeded"] == status["nodes_queried"]
+        and not status["truncated"] and not status["malformed"])
+    if status["query_complete"]:
+        status["count_match"] = (
+            status["query_total"] == detection_queries)
+    entries = []
+    class_summary = {}
+    for domain, (queries, nx) in counts.items():
+        cls, first_seen = classes[domain]
+        entries.append({"domain": domain, "queries": queries,
+                        "nx": nx if nx_known else None,
+                        "class": cls, "first_seen": first_seen})
+        summary = class_summary.setdefault(
+            cls, {"unique_domains": 0, "queries": 0})
+        summary["unique_domains"] += 1
+        summary["queries"] += queries
+    for cls in ("known", "new", "unknown"):
+        class_summary.setdefault(
+            cls, {"unique_domains": 0, "queries": 0})
+    selected = _select_night_domains(entries)
+    listed = []
+    for entry in selected:
+        domain, was_truncated, original_length = _sanitize_untrusted(
+            entry["domain"], NIGHT_EVIDENCE_DOMAIN_MAX_CHARS)
+        item = {"domain": domain, "queries": entry["queries"],
+                "nx": entry["nx"], "class": entry["class"],
+                "first_seen": entry["first_seen"],
+                "selection": entry["selection"]}
+        if was_truncated:
+            item["domain_truncated"] = True
+            item["domain_original_length"] = original_length
+        listed.append(item)
+    listed_queries = sum(e["queries"] for e in selected)
+    return {
+        "domains": listed,
+        "listed_domains": len(listed),
+        # unique / omitted は収集できた範囲の値。exact でなければ
+        # 下限値であり、省略分がさらにある可能性を残す。
+        "unique_domains": len(counts),
+        "unique_domains_exact": status["query_complete"],
+        "omitted_domains": len(counts) - len(listed),
+        "omitted_queries": status["query_total"] - listed_queries,
+        "domain_classes": class_summary,
+        "reply_types": reply_types,
+        "reply_types_complete": bool(
+            reply_complete
+            and status["nodes_succeeded"] == status["nodes_queried"]),
+        "domain_query": status,
+    }
+
+
+def _cap_night_evidence_size(evidence):
+    """evidence 全体を上限バイト数に収める（切り捨ては記録する）。
+
+    まず載せたドメインを優先度の低い順（fill -> top -> reserve、
+    各枠内では件数の少ない順）に落とし、omitted 件数を更新する。
+    それでも収まらなければ reply_types の小さいコード、baseline の
+    top_domains、過去夜間の列挙の順に落とす（past_max / 倍率などの
+    要約は残す）。
+    """
+    def size():
+        return len(json.dumps(evidence, ensure_ascii=False).encode())
+
+    recent = evidence["recent"]
+    if size() <= NIGHT_EVIDENCE_MAX_BYTES:
+        return evidence
+    recent["evidence_truncated"] = True
+    domains = recent.get("domains") or []
+    priority = {"fill": 0, "top": 1, "reserve": 2}
+    while domains and size() > NIGHT_EVIDENCE_MAX_BYTES:
+        victim = min(domains,
+                     key=lambda e: (priority.get(e.get("selection"), 0),
+                                    e["queries"], e["domain"]))
+        domains.remove(victim)
+        recent["listed_domains"] = len(domains)
+        if recent.get("omitted_domains") is not None:
+            recent["omitted_domains"] += 1
+        if recent.get("omitted_queries") is not None:
+            recent["omitted_queries"] += victim["queries"]
+    reply_types = recent.get("reply_types") or {}
+    while reply_types and size() > NIGHT_EVIDENCE_MAX_BYTES:
+        smallest = min(reply_types, key=lambda c: reply_types[c])
+        del reply_types[smallest]
+        recent["reply_types_complete"] = False
+    baseline = evidence.get("baseline") or {}
+    while baseline.get("top_domains") \
+            and size() > NIGHT_EVIDENCE_MAX_BYTES:
+        baseline["top_domains"].pop()
+    while recent.get("past_nights") \
+            and size() > NIGHT_EVIDENCE_MAX_BYTES:
+        recent["past_nights"].pop(0)
+    return evidence
+
 def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
     """検知結果を activeban の report イベント（JSON dict）に変換する。
 
-    nx_deadline は NX 追加クエリ全体予算の期限（R39、monotonic 基準）。
-    予算切れでもイベント自体は従来 evidence で必ず組み立てる。
+    nx_deadline は判断材料の追加クエリ全体予算の期限（R39、
+    monotonic 基準。NX / NIGHT 共用）。予算切れでもイベント自体は
+    従来 evidence で必ず組み立てる。
     """
     device = _device_for_identity(conn, identity)
     baseline = _baseline_summary(conn, identity, now)
@@ -2385,6 +2877,66 @@ def build_activeban_event(conn, identity, kind, now, nx_deadline=None):
                     "recent": {"window_seconds": DAY, "new_pair_count": n,
                                "top_new_domains": top},
                     "baseline": baseline}}
+    if kind == "NIGHT":
+        # MAC 同定済みだけを通常の BAN / LLM 検証経路へ渡す。
+        # 未同定 identity（旧 IP identity 等）は通知のみで、IP だけを
+        # 根拠に別端末を巻き込む暫定執行へは回さない。
+        if not identity.startswith("mac:"):
+            return None
+        recent = _night_recent(conn, identity, now)
+        # ドメイン別内訳は検知時の FTL 追加クエリで取る。取得失敗
+        # でも state 由来 evidence で REPORT する: BAN 発火を
+        # 追加クエリの成否に依存させない。取れなかった内訳は
+        # recent 側で null（不明）のまま残る。
+        try:
+            recent.update(fetch_night_evidence(
+                conn, identity, now,
+                recent["window_start"], recent["window_end"],
+                deadline=nx_deadline))
+        except Exception as e:
+            print("night evidence: unexpected failure (%s); "
+                  "reporting without domain breakdown" % e,
+                  file=sys.stderr)
+            recent["domain_query"] = {
+                "query_complete": False,
+                "nodes_queried": 0,
+                "nodes_succeeded": 0,
+                "window_start": recent["window_start"],
+                "window_end": recent["window_end"],
+                "attributed_clients": 0,
+                "segments": 0,
+                "truncated": False,
+                "malformed": False,
+                "detection_queries": None,
+                "query_total": None,
+                "count_delta": None,
+                "count_match": None,
+                "budget_exhausted": False}
+        # baseline のドメイン名・端末名も信頼できない文字列として
+        # 整えてから evidence に入れる（長さ・制御文字）。
+        night_baseline = dict(baseline)
+        night_baseline["top_domains"] = [
+            _sanitize_untrusted(d, NIGHT_EVIDENCE_DOMAIN_MAX_CHARS)[0]
+            for d in baseline.get("top_domains") or []]
+        evidence_device = dict(device)
+        if evidence_device.get("name"):
+            evidence_device["name"] = _sanitize_untrusted(
+                evidence_device["name"], 128)[0]
+        evidence = _cap_night_evidence_size(
+            {"device": evidence_device, "recent": recent,
+             "baseline": night_baseline})
+        ratio = recent["ratio_to_past_max"]
+        reason = ("night traffic deviation: %d queries %s "
+                  "(previous busiest sampled night %s, ratio %s)"
+                  % (recent["counts"]["queries"],
+                     recent["window_local"],
+                     recent["past_max"]
+                     if recent["past_max"] is not None else "unknown",
+                     ("%.2f" % ratio) if ratio is not None
+                     else "unknown"))
+        return {"device": device, "trigger": "night", "reason": reason,
+                "ttl": CONFIG["activeban"]["ttl_seconds"],
+                "evidence": evidence}
     return None
 
 
@@ -2478,12 +3030,17 @@ def queue_bridge_events(conn, findings, now,
     進んで二度と送られない、という事故を構造的に無くす。
     戻り値は積んだ件数。
 
-    NX 追加クエリにはこの1回の検知処理全体での時間予算がある
-    （R39: activeban.nx_evidence_total_timeout_seconds、既定60秒）。
+    判断材料の追加クエリ（NX / NIGHT）にはこの1回の検知処理全体
+    での時間予算がある（R39:
+    activeban.nx_evidence_total_timeout_seconds、既定60秒）。
     端末ごとの上限だけでは、多数端末・全ノード障害時に待ちが端末数に
-    比例して積み上がる。予算は最初の NX_SPIKE イベント組み立て時に
+    比例して積み上がる。予算は最初の対象イベント組み立て時に
     起算し、予算切れの端末は追加材料なしの従来 evidence で REPORT
     する（REPORT 自体は落とさない）。新しい常駐 worker は持たない。
+
+    同一 (identity, kind) の所見が重なっても REPORT は1件だけ積む
+    （重複 BAN 要求を作らない。再送は bridge_outbox の同一行の
+    リトライが担い、activeban 側でも同一材料は重複として扱われる）。
     """
     cfg = CONFIG["activeban"]
     if not cfg["enabled"]:
@@ -2491,9 +3048,10 @@ def queue_bridge_events(conn, findings, now,
     if nx_total_timeout_seconds is None:
         nx_total_timeout_seconds = cfg.get(
             "nx_evidence_total_timeout_seconds", 60)
-    nx_budget = max(0.0, float(nx_total_timeout_seconds))
-    nx_deadline = None
+    evidence_budget = max(0.0, float(nx_total_timeout_seconds))
+    evidence_deadline = None
     queued = 0
+    seen = set()
     for identity, kind, _akeys, _text in findings:
         if identity.startswith("unresolved:"):
             # 未解決バケットは執行の契機にしない（MAC 不明のまま
@@ -2501,10 +3059,13 @@ def queue_bridge_events(conn, findings, now,
             continue
         if kind not in cfg["report_kinds"]:
             continue
-        if kind == "NX_SPIKE" and nx_deadline is None:
-            nx_deadline = time.monotonic() + nx_budget
+        if (identity, kind) in seen:
+            continue
+        seen.add((identity, kind))
+        if kind in ("NX_SPIKE", "NIGHT") and evidence_deadline is None:
+            evidence_deadline = time.monotonic() + evidence_budget
         event = build_activeban_event(
-            conn, identity, kind, now, nx_deadline=nx_deadline)
+            conn, identity, kind, now, nx_deadline=evidence_deadline)
         if event is None:
             continue
         conn.execute(

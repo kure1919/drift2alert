@@ -8,6 +8,8 @@
   python3 - --db /srv/pi-hole/etc-pihole/pihole-FTL.db --start EPOCH --end EPOCH
   python3 - --db ... --nx-segments '[[client, start, end], ...]'
                                         # NX ドメイン別件数（判断材料用）
+  python3 - --db ... --domain-segments '[[client, start, end], ...]'
+                                        # 全ドメイン別件数+reply_type別（同上）
   python3 - --db ... --selftest        # スキーマ解決＋実集計の疎通確認
   python3 - --db ... --schema          # 全テーブルとカラムを JSON で出す
 
@@ -18,6 +20,13 @@
 
 出力 (--nx-segments): {"nx_domains": [[domain, nx_count], ...]（全件）,
   "nx_total": 合計, "truncated": 上限で切り捨てたか}
+出力 (--domain-segments): {"domains": [[domain, count, nx_count], ...]（全件）,
+  "total": 合計, "nx_total": NX 合計（reply_type が無ければ null）,
+  "reply_types": {FTL reply_type コード文字列: 件数}（無ければ null）、
+  "distinct_domains": ユニーク数（切り捨て前）, "truncated": 同上}
+  reply_type は FTL 内部コードの生値で、DNS RCODE ではない。意味が
+  確定しているのは 2 = NXDOMAIN だけなので、他コードへ勝手に名前を
+  付けない（呼び出し側・LLM へも生コードのまま渡す）。
   segments は「この client のこの時間帯だけ」という帰属区間の列で、
   呼び出し側（drift2alert）が検知時の帰属記録から作る。現在の
   MAC/IP 対応で過去ログを引き直さないための形。
@@ -271,16 +280,7 @@ NX_DOMAIN_CAP = 100000
 NX_SEGMENT_CAP = 10000
 
 
-def nx_domains(db, segments):
-    """帰属区間 [client, start, end] の列について NX ドメイン別件数を全件返す。
-
-    上位 N 件だけを返すと、ノード間で合算したときの全体上位が
-    ずれる（各ノードで圏外のドメインが合算で上位に入り得る）ため、
-    ここでは全ドメインの件数を返し、上位抽出と distinct（和集合）は
-    呼び出し側が全体集計後に行う。
-    reply_type が無い DB では NX を測れないので例外にする（0 件と
-    「測れていない」を混同しない。呼び出し側は部分失敗として扱う）。
-    """
+def _clean_segments(segments):
     if not isinstance(segments, list) or len(segments) > NX_SEGMENT_CAP:
         raise ValueError("invalid segments")
     cleaned = []
@@ -293,6 +293,37 @@ def nx_domains(db, segments):
         if end <= start:
             continue
         cleaned.append((seg[0], start, end))
+    return cleaned
+
+
+def _segment_chunks(cleaned, client_expr):
+    """区間を OR 条件で束ねた (conds, params) を分割して yield する。
+
+    区間ごとにクエリを分けると区間数だけ FTL を走査する。変数上限
+    （古い SQLite で 999）に触れないよう 100 区間ずつに切る。
+    """
+    for i in range(0, len(cleaned), 100):
+        chunk = cleaned[i:i + 100]
+        conds = " OR ".join(
+            "(%s = ? AND q.timestamp >= ? AND q.timestamp < ?)"
+            % client_expr for _ in chunk)
+        params = []
+        for client, start, end in chunk:
+            params += [client, start, end]
+        yield conds, params
+
+
+def nx_domains(db, segments):
+    """帰属区間 [client, start, end] の列について NX ドメイン別件数を全件返す。
+
+    上位 N 件だけを返すと、ノード間で合算したときの全体上位が
+    ずれる（各ノードで圏外のドメインが合算で上位に入り得る）ため、
+    ここでは全ドメインの件数を返し、上位抽出と distinct（和集合）は
+    呼び出し側が全体集計後に行う。
+    reply_type が無い DB では NX を測れないので例外にする（0 件と
+    「測れていない」を混同しない。呼び出し側は部分失敗として扱う）。
+    """
+    cleaned = _clean_segments(segments)
     from_sql, domain_expr, client_expr, has_reply, _table = \
         resolve_schema(db)
     if not has_reply:
@@ -300,19 +331,10 @@ def nx_domains(db, segments):
             "no reply_type column: NXDOMAIN domains cannot be measured "
             "on this node")
     counts = {}
-    # 区間ごとにクエリを分けると区間数だけ FTL を走査する。OR 条件で
-    # 束ね、変数上限（古い SQLite で 999）に触れないよう分割する。
-    for i in range(0, len(cleaned), 100):
-        chunk = cleaned[i:i + 100]
-        conds = " OR ".join(
-            "(%s = ? AND q.timestamp >= ? AND q.timestamp < ?)"
-            % client_expr for _ in chunk)
+    for conds, params in _segment_chunks(cleaned, client_expr):
         sql = ("SELECT %s, COUNT(*) FROM %s "
                "WHERE q.reply_type = %d AND (%s) GROUP BY 1"
                % (domain_expr, from_sql, NXDOMAIN_REPLY_TYPE, conds))
-        params = []
-        for client, start, end in chunk:
-            params += [client, start, end]
         for domain, count in db.execute(sql, params):
             if isinstance(domain, str) and domain:
                 counts[domain] = counts.get(domain, 0) + int(count)
@@ -321,6 +343,56 @@ def nx_domains(db, segments):
     return {
         "nx_domains": [[d, c] for d, c in ordered[:NX_DOMAIN_CAP]],
         "nx_total": sum(counts.values()),
+        "truncated": truncated,
+    }
+
+
+def domain_domains(db, segments):
+    """帰属区間の列について全ドメイン別件数と reply_type 別件数を返す。
+
+    NIGHT（夜間通信量逸脱）の判断材料用。nx_domains と同じ理由で
+    全ドメインを返し、上位抽出・distinct・新規/既観測の分類は
+    呼び出し側が全体集計後に行う。reply_type が無い DB でも
+    ドメイン別件数は測れるので例外にせず、nx 系と reply_types を
+    null（不明）で返す。ドメインが空/非文字列の行はドメイン別
+    集計には入れないが、total / reply_types には数える（検知側の
+    総数との差として呼び出し側に見える形にする）。
+    """
+    cleaned = _clean_segments(segments)
+    from_sql, domain_expr, client_expr, has_reply, _table = \
+        resolve_schema(db)
+    counts = {}       # domain -> [count, nx]
+    reply_types = {}  # str(code) -> count
+    total = 0
+    for conds, params in _segment_chunks(cleaned, client_expr):
+        if has_reply:
+            sql = ("SELECT %s, q.reply_type, COUNT(*) FROM %s "
+                   "WHERE (%s) GROUP BY 1, 2"
+                   % (domain_expr, from_sql, conds))
+        else:
+            sql = ("SELECT %s, NULL, COUNT(*) FROM %s "
+                   "WHERE (%s) GROUP BY 1"
+                   % (domain_expr, from_sql, conds))
+        for domain, reply_type, count in db.execute(sql, params):
+            count = int(count)
+            total += count
+            if has_reply:
+                key = "null" if reply_type is None else str(reply_type)
+                reply_types[key] = reply_types.get(key, 0) + count
+            if isinstance(domain, str) and domain:
+                entry = counts.setdefault(domain, [0, 0])
+                entry[0] += count
+                if has_reply and reply_type == NXDOMAIN_REPLY_TYPE:
+                    entry[1] += count
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    truncated = len(ordered) > NX_DOMAIN_CAP
+    return {
+        "domains": [[d, c, nx] for d, (c, nx) in ordered[:NX_DOMAIN_CAP]],
+        "total": total,
+        "nx_total": (reply_types.get(str(NXDOMAIN_REPLY_TYPE), 0)
+                     if has_reply else None),
+        "reply_types": reply_types if has_reply else None,
+        "distinct_domains": len(counts),
         "truncated": truncated,
     }
 
@@ -365,6 +437,10 @@ def main():
     ap.add_argument("--nx-segments", default=None,
                     help="JSON list of [client, start, end] attribution "
                          "segments; print NX domain counts for them")
+    ap.add_argument("--domain-segments", default=None,
+                    help="JSON list of [client, start, end] attribution "
+                         "segments; print all-domain counts and "
+                         "reply_type counts for them")
     args = ap.parse_args()
 
     db = open_db(args.db)
@@ -376,6 +452,10 @@ def main():
         elif args.nx_segments is not None:
             print(json.dumps(
                 nx_domains(db, json.loads(args.nx_segments)),
+                ensure_ascii=False))
+        elif args.domain_segments is not None:
+            print(json.dumps(
+                domain_domains(db, json.loads(args.domain_segments)),
                 ensure_ascii=False))
         else:
             print(json.dumps(collect(db, args.start, args.end)))

@@ -41,7 +41,7 @@ IP does not inherit another device's history):
 | `NEW_CLIENT` | A device that was not in the baseline appeared | No — discovery |
 | `NEW_PAIR` | A machine-like device (small destination set) queried a domain it never queried before | No — discovery |
 | `NX_SPIKE` | NXDOMAIN count/ratio jumped far above the device's own baseline (DGA / misconfiguration signature) | **Yes** |
-| `NIGHT` | 00:00–05:00 traffic far above the device's previous busiest night | No (configurable) |
+| `NIGHT` | 00:00–05:00 traffic far above the device's previous busiest night | **Yes** (configurable; MAC-identified devices only, trigger `night`) |
 | `NEW_PAIR_BURST` | A machine-like device touched an abnormal *number* of new destinations in 24 h (one-shot-each spray that per-pair detection misses). Bridge-reported only once the identity is 7+ days old: a younger identity has no established destinations by definition, so its first-day all-new traffic is not a burst (it is still notified) | **Yes** (configurable) |
 | `INTEL` | A destination touched in the last 24 h matches a threat-intel domain list (optional; use high-precision malware/C2/phishing feeds only) | **Yes** (configurable) |
 | `TREND` | Query volume or new-destination count keeps rising across 10-day buckets (slow-drift poisoning that short-window comparisons absorb into the baseline). Machine-like devices only, known for 40+ days | No — notify only |
@@ -56,7 +56,10 @@ existing list).
 
 Discovery signals are deliberately **not** ban triggers. New is not
 dangerous; *quantitatively abnormal* is. When the optional activeban
-bridge is enabled, only `NX_SPIKE` is reported by default, and the
+bridge is enabled, `NX_SPIKE` and `NIGHT` are reported by default
+(an explicit `report_kinds` in config always wins, so an existing
+config without `NIGHT` keeps night deviation notify-only until it
+is added), and the
 report carries the evidence a review needs: a counted `recent` block
 (24 h query/NX counts, ratios, new destinations) and a `baseline`
 block (30-day median volume, NX rate, established top domains)
@@ -78,6 +81,23 @@ consistency separately from retrieval success (`detection_nx`,
 `nx_total`, `nx_count_delta`, `nx_count_match`): even when every
 node answers, a total that disagrees with the detection count is
 marked `nx_count_match: false` instead of passing as complete.
+For `NIGHT` the recent block carries the detection time, the
+00:00–05:00 JST window, hourly counts, the sampled previous
+nights with their maximum and the ratio to it, and a per-FQDN
+breakdown fetched the same way over the night window and the same
+attribution segments: at most 30 domains, with a reserved quota
+for destinations first learned that night (or with no learning
+record) so a flood of established destinations cannot push them
+out of the evidence, plus unique/omitted counts, known/new/unknown
+class totals, and raw FTL `reply_type` counts (only code 2,
+NXDOMAIN, has a confirmed meaning). Domain names are untrusted
+strings and are length-capped and stripped of control characters;
+the whole evidence is size-capped with any truncation recorded in
+the omitted counts. If that query fails or its budget runs out,
+the report still goes out with the state-derived evidence and the
+breakdown marked unknown (`null`, never zero or an empty list).
+Only MAC-identified devices are bridge-reported for `NIGHT`;
+unidentified night traffic stays a notification.
 
 Notifications go to Nextcloud Talk (or stdout when unconfigured).
 Domains in notifications are defanged (`example[.]com`) so chat
