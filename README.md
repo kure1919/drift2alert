@@ -295,6 +295,9 @@ The probe's design and the receiving side are specified in §7
 - `drift2alert.py` — the monitor (stdlib only)
 - `resolver.py` — IP→MAC resolution across routers (lease feed,
   router neighbor-feed, FTL client bindings, static map)
+- `tools/sync_resolver.py` — keeps the resolver body byte-identical
+  with activeban's vendored `everytrust_resolver.py` (headers differ;
+  run it after editing either copy, `--check` to verify)
 - `fastlane.py` — the 5-minute tripwire lane (canary + NX bursts)
 - `pihole_collect.py` — the on-node collector (read-only FTL queries)
 - `intel_fetch.py` — daily threat-intel list refresh with sanity gates

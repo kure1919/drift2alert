@@ -23,6 +23,18 @@
   - 複数の有効な情報源で MAC が食い違う場合は優先順位で決め、競合を
     Resolver.conflicts に記録する（呼び出し側がジャーナルに残す）。
   - どの情報源でも引けなければ未解決のまま返す。MAC を捏造しない。
+
+Vendored sync: activeban ships this same module body as
+``everytrust_resolver.py`` (the products deploy independently, so
+neither imports the other at runtime, but IP->MAC identification must
+not diverge between detection and enforcement).  Everything below this
+header is byte-identical in both repositories; only the header differs.
+After editing the body here, run ``tools/sync_resolver.py`` and both
+test suites.  ``tests/test_resolver_sync.py`` in each repository fails
+if the bodies diverge while the sibling checkout is present.
+
+Note: MAC addresses in this module are lowercase.  Callers that use
+uppercase MACs must normalize at the boundary.
 """
 
 import ipaddress
