@@ -381,6 +381,14 @@ windows, and the ignore lists (`ignore_clients`,
 `ignore_new_pair`, `ignore_domain_patterns`) are all in the config
 file; the config example documents each key.
 
+## Review history
+
+Code, tests, and commit messages cite external-review findings as
+`R73`, `R99-2`, and so on. [`docs/review-history.md`](docs/review-history.md)
+explains what each cited number meant, what was done about it, and
+where it stands now — including the early rounds where the same
+number meant different things in this project and in activeban.
+
 ## Privacy note
 
 A household's DNS history is sensitive. The state database directory
