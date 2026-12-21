@@ -21,10 +21,18 @@ identity. activeban's side of the contract is deliberately generic:
 any detector that reports in the documented JSON shape can drive it,
 and drift2alert is simply one such detector.
 
-> **Status: experimental "utakata" project** — *utakata* (泡沫) is foam
-> on water: here today, gone tomorrow. Built for the author's own home,
-> published in case it is useful to someone. Maintenance is best-effort
-> and may stop at any time. No promotion, no roadmap.
+> **Status: v0.1 — in stable operation** since December 2026 on the
+> author's own home network, alongside its companion
+> [activeban](https://github.com/kure1919/activeban). Still an
+> "utakata" project — *utakata* (泡沫) is foam on water: here today,
+> gone tomorrow. Built for the author's own home, published in case
+> it is useful to someone. Maintenance is best-effort and may stop
+> at any time. No promotion, no roadmap.
+>
+> **Stability:** only `main` is supported; there are no backports to
+> old tags. Patch releases (0.1.x) keep compatibility. Breaking
+> changes are reserved for the next minor version (0.2) and are
+> documented with their update procedure instead of migrated.
 
 > **Renamed:** this project was called *lanlookout* until December
 > 2026. It was renamed to avoid confusion with an unrelated project
