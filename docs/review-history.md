@@ -140,6 +140,7 @@ validation; R95 **unverified**; R96 MAC-unit flap threshold; R97
 | R103 | NIGHT evidence completeness hid queries whose domain name could not be collected, and the prompt described any total mismatch as a lower bound. | Collector reports `unnamed_total`; evidence carries `unnamed_queries`; `query_complete` requires it to be zero; `count_match`/`count_delta` state total consistency including excess; prompt says incomplete/inconsistent, not lower bound. Fixed. |
 | R104 | Pi-hole executor test import crash (activeban side). | See activeban's page. |
 | R105–R106 | flint-kick agent `del_client` empty-stdout acceptance and mandatory `flock` (activeban side, with real-hardware gates). | See activeban's page. |
+| R107–R108 | Duplicate LLM keep notifications after re-reports with changed counts, the MAC × `req` suppression scope, and the deploy script's rollback gaps (activeban side). | See activeban's page. No drift2alert code change: re-reporting changed material is by design; suppression lives in the daemon. |
 
 ## Numbers with no entry above
 
