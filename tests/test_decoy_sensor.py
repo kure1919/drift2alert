@@ -46,6 +46,17 @@ class SensorTest(unittest.TestCase):
         self.assertEqual(ev["evidence"]["destination_ports"],
                          [23, 80, 443, 8080, 12345])
 
+    def test_scan_distinct_ports_escalates(self):
+        # warn/record ports only, but 5 distinct in the window = scan
+        for p in (80, 443, 8080, 8443):
+            self.assertIsNone(self.sensor.handle_line(line(dport=p)))
+        ev = self.sensor.handle_line(line(dport=12345))
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["evidence"]["trigger"], "port_scan")
+        self.assertEqual(len(self.sent), 1)
+        # no re-report inside the window
+        self.assertIsNone(self.sensor.handle_line(line(dport=9999)))
+
     def test_suppression_needs_src_and_interface(self):
         maint = line(src="192.168.150.8", dst="192.168.100.10",
                      iface="wlan1")
@@ -297,9 +308,11 @@ class RunEofTest(unittest.TestCase):
 class EvidencePortCapTest(unittest.TestCase):
     def test_many_record_ports_still_report_ban_port(self):
         sent = []
-        sensor = ds.DecoySensor(send=sent.append,
-                                clock=lambda: 1000.0,
-                                audit=lambda r: None)
+        # scan escalation off: this test is about the evidence cap
+        sensor = ds.DecoySensor(
+            config={"scan_distinct_ports": 1000},
+            send=sent.append, clock=lambda: 1000.0,
+            audit=lambda r: None)
         for port in range(10000, 10064):  # 64 record ports first
             sensor.handle_line(line(dport=port))
         ev = sensor.handle_line(line(dport=22))

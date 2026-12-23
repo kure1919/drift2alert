@@ -4,9 +4,12 @@
 Reads nftables log lines carrying the prefix DECOY: with IN=/SRC=/DST=/DPT=
 fields, classifies destination ports from config, and emits at most one
 immediate REPORT per source per dedup window for ban-class ports.
-Warn/record-class contacts never produce a REPORT (design S02); they are
-only aggregated locally and attached as evidence context when a ban-class
-contact from the same source follows within the window.
+Warn/record-class contacts alone never produce a REPORT (design S02);
+they are aggregated locally and attached as evidence context when a
+ban-class contact from the same source follows within the window.
+Port-scan escalation: touching `scan_distinct_ports` or more distinct
+ports within the window is itself a REPORT, whatever their classes —
+that is the scan this sensor exists to catch.
 
 This module is the mechanical core only: no network I/O except through the
 injected `send` callable, so classification/bundling/suppression are unit
@@ -36,6 +39,8 @@ DEFAULT_CONFIG = {
     ],
     "ban_ports": [22, 23, 445, 3389, 5900, 6379, 27017],
     "warn_ports": [80, 443, 8080, 8443],
+    # Distinct ports touched within the window that count as a scan.
+    "scan_distinct_ports": 5,
     # Maintenance suppression (S06): source + receiving interface must
     # both match. Notebook is 192.168.150.8, arriving routed on the
     # human-VLAN face; confirm the face name on the real device.
@@ -211,10 +216,14 @@ class DecoySensor:
                 "destination_ip": hit["dst"],
                 "destination_port": hit["dport"],
             })
-        # S03: report on first ban-class contact; later contacts in the
-        # window only update local state, never re-REPORT (no TTL/gen churn).
-        if cls != "ban" or rec["reported"]:
+        # S03: report on first ban-class contact, or when the distinct
+        # port count in the window reaches the scan threshold; later
+        # contacts only update local state, never re-REPORT.
+        scan = len(rec["ports"]) >= int(
+            self.cfg.get("scan_distinct_ports", 5))
+        if rec["reported"] or (cls != "ban" and not scan):
             return None
+        trigger = "ban_port" if cls == "ban" else "port_scan"
         rec["reported"] = True
         # R64: 受付側の上限（64ポート）と送受信制約を一致させる。
         # 即BAN根拠ポート（今回の接触含む）を必ず保持し、warn ->
@@ -244,6 +253,7 @@ class DecoySensor:
                 "distinct_ports": len(sent_ports),
                 "ports_truncated": len(rec["ports"]) - len(sent_ports),
                 "connection_established": False,
+                "trigger": trigger,
             },
         }
         self.send(event)
