@@ -142,6 +142,19 @@ validation; R95 **unverified**; R96 MAC-unit flap threshold; R97
 | R105–R106 | flint-kick agent `del_client` empty-stdout acceptance and mandatory `flock` (activeban side, with real-hardware gates). | See activeban's page. |
 | R107–R108 | Duplicate LLM keep notifications after re-reports with changed counts, the MAC × `req` suppression scope, and the deploy script's rollback gaps (activeban side). | See activeban's page. No drift2alert code change: re-reporting changed material is by design; suppression lives in the daemon. |
 
+## R109–R110: decoy scan escalation review
+
+Origin: the operator's intent for the decoy sensor was "high-risk
+port = immediate BAN, many ports in a short window = scan = BAN",
+but warn/record contacts never escalated. Scan escalation by
+distinct-port count (`scan_distinct_ports`, default 5) was added
+2026-12-23 (`abdf63b`); R109 and R110 review that change.
+
+| ID | Finding | Response / current state |
+|---|---|---|
+| R109 | The sensor added `evidence.trigger`, but the SSH receiver enforces an exact evidence key set, so **every** REPORT — ban-port ones included — was refused as `bad evidence`. Unit tests on both sides passed; the combination was untested. | `trigger` is no longer sent; it stays in the local audit log. Wire contract unchanged, fixed trigger/TTL untouched. Receiver reason reworded to cover scan reports. Contract test pins the exact evidence key set on the sensor side. Fixed. |
+| R110 | `scan_distinct_ports` was converted per event with `int()`: 0/negative/1.9 turned a single warn contact into a REPORT; null/non-numeric crashed the detection loop on first contact. Config example lacked the key and described the old behaviour. | Threshold validated once at startup (int, 2..65535, bool rejected); bad config fails loudly at init. Config example and comments updated. Fixed. |
+
 ## Numbers with no entry above
 
 Any missing number was not cited in this repository; its meaning is

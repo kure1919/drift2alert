@@ -52,10 +52,26 @@ class SensorTest(unittest.TestCase):
             self.assertIsNone(self.sensor.handle_line(line(dport=p)))
         ev = self.sensor.handle_line(line(dport=12345))
         self.assertIsNotNone(ev)
-        self.assertEqual(ev["evidence"]["trigger"], "port_scan")
+        # R109: no trigger key on the wire (receiver exact key set)
+        self.assertNotIn("trigger", ev["evidence"])
         self.assertEqual(len(self.sent), 1)
         # no re-report inside the window
         self.assertIsNone(self.sensor.handle_line(line(dport=9999)))
+
+    def test_evidence_keys_match_receiver_contract(self):
+        # R109 contract: activeban-decoy-ssh requires this exact set
+        ev = self.sensor.handle_line(line())
+        self.assertEqual(set(ev["evidence"]), {
+            "source_ip", "destination_ip", "interface", "protocol",
+            "first_seen", "last_seen", "destination_ports",
+            "warn_ports", "record_ports", "syn_count",
+            "distinct_ports", "ports_truncated",
+            "connection_established"})
+
+    def test_bad_scan_threshold_rejected_at_init(self):
+        for bad in (0, 1, -1, 1.9, None, "bad", True, 65536):
+            with self.assertRaises(ValueError):
+                ds.DecoySensor(config={"scan_distinct_ports": bad})
 
     def test_suppression_needs_src_and_interface(self):
         maint = line(src="192.168.150.8", dst="192.168.100.10",

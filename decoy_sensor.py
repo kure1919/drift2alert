@@ -110,6 +110,16 @@ class DecoySensor:
         self.warn_ports = set(cfg["warn_ports"])
         self.suppress = {(s["src"], s["interface"])
                          for s in cfg.get("suppress", [])}
+        # R110: validate once at startup; a bad threshold must fail
+        # loudly here, never silently become single-contact BAN or
+        # crash the detection loop on first contact.
+        scan = cfg.get("scan_distinct_ports", 5)
+        if isinstance(scan, bool) or not isinstance(scan, int) \
+                or not 2 <= scan <= 65535:
+            raise ValueError(
+                "scan_distinct_ports must be an int in 2..65535, "
+                "got %r" % (scan,))
+        self.scan_distinct_ports = scan
         # src -> aggregation record for the current bundling window
         self.tracked = {}
 
@@ -219,11 +229,16 @@ class DecoySensor:
         # S03: report on first ban-class contact, or when the distinct
         # port count in the window reaches the scan threshold; later
         # contacts only update local state, never re-REPORT.
-        scan = len(rec["ports"]) >= int(
-            self.cfg.get("scan_distinct_ports", 5))
+        scan = len(rec["ports"]) >= self.scan_distinct_ports
         if rec["reported"] or (cls != "ban" and not scan):
             return None
         trigger = "ban_port" if cls == "ban" else "port_scan"
+        # R109: trigger stays local (audit log). The receiver enforces
+        # an exact evidence key set; adding a wire key breaks every
+        # REPORT, ban-port ones included.
+        self.audit({"event": "decoy_report", "source_ip": hit["src"],
+                    "trigger": trigger,
+                    "distinct_ports": len(rec["ports"])})
         rec["reported"] = True
         # R64: 受付側の上限（64ポート）と送受信制約を一致させる。
         # 即BAN根拠ポート（今回の接触含む）を必ず保持し、warn ->
@@ -253,7 +268,6 @@ class DecoySensor:
                 "distinct_ports": len(sent_ports),
                 "ports_truncated": len(rec["ports"]) - len(sent_ports),
                 "connection_established": False,
-                "trigger": trigger,
             },
         }
         self.send(event)

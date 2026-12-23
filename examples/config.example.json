@@ -85,13 +85,14 @@
   "dns"
  ],
  "decoy": {
-  "_comment": "Optional port-scan decoy sensor (decoy_sensor.py, independent systemd service). Add \"portscan\" to enabled_sensors on hosts that run it (main sensor host: dns+portscan, Pi Zero W: portscan only). Faces map each Wi-Fi interface to its VLAN CIDR and decoy address; only ban_ports contacts are reported to activeban over SSH forced-command (qsensor account, trigger/TTL fixed server-side), warn/record ports never report. suppress lists maintenance sources (notebook 192.168.150.8 on the human-VLAN face) that are never evidence. heartbeat_path mtime is the liveness signal (log subscription self-check), not the last detection.",
+  "_comment": "Optional port-scan decoy sensor (decoy_sensor.py, independent systemd service). Add \"portscan\" to enabled_sensors on hosts that run it (main sensor host: dns+portscan, Pi Zero W: portscan only). Faces map each Wi-Fi interface to its VLAN CIDR and decoy address; ban_ports contacts report immediately; warn/record contacts report only when distinct ports touched within the bundling window (max 120s, idle 30s) reach scan_distinct_ports (default 5 when the key is absent). Reports go to activeban over SSH forced-command (qsensor account, trigger/TTL fixed server-side). suppress lists maintenance sources (notebook 192.168.150.8 on the human-VLAN face) that are never evidence. heartbeat_path mtime is the liveness signal (log subscription self-check), not the last detection.",
   "faces": [
    {"interface": "wlan0", "cidr": "192.168.200.0/24", "decoy_ip": "192.168.200.10"},
    {"interface": "wlan1", "cidr": "192.168.100.0/24", "decoy_ip": "192.168.100.10"}
   ],
   "ban_ports": [22, 23, 445, 3389, 5900, 6379, 27017],
   "warn_ports": [80, 443, 8080, 8443],
+  "scan_distinct_ports": 5,
   "suppress": [{"src": "192.168.150.8", "interface": "wlan1"}],
   "dedup_window_seconds": 120,
   "idle_window_seconds": 30,
