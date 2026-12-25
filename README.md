@@ -23,11 +23,10 @@ and drift2alert is simply one such detector.
 
 > **Status: v0.1 — in stable operation** since December 2026 on the
 > author's own home network, alongside its companion
-> [activeban](https://github.com/kure1919/activeban). Still an
-> "utakata" project — *utakata* (泡沫) is foam on water: here today,
-> gone tomorrow. Built for the author's own home, published in case
-> it is useful to someone. Maintenance is best-effort and may stop
-> at any time. No promotion, no roadmap.
+> [activeban](https://github.com/kure1919/activeban). Built for a
+> small home or SOHO LAN and published for anyone running one like
+> it. Issues and reports from real deployments are welcome; support
+> is best-effort.
 >
 > **Stability:** only `main` is supported; there are no backports to
 > old tags. Patch releases (0.1.x) keep compatibility. Breaking
