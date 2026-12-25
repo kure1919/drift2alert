@@ -23,7 +23,9 @@ seriously.
 ## Scope notes
 
 drift2alert is a read-only monitor. It assumes the host it runs on and
-its SSH access to the Pi-hole nodes are trusted local components.
+its SSH access to the Pi-hole nodes, and — when the decoy sensor
+is enabled — the journal input it reads and the forced-command
+receiver it reports to, are trusted local components.
 The only outbound actions it takes are posting notifications and —
 when the operator enables the bridge — reporting events to the
 operator's own activeban host over an SSH forced command. Findings

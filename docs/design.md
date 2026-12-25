@@ -115,6 +115,19 @@ through the staged resolver described below. Two honest limits:
 
 ### Resolution across routers (lease feed)
 
+**Configuration requirement.** On a VLAN / multi-segment network,
+set `ftl_direct_networks` to the Pi-hole segment CIDRs (IPv4 and
+ULA): FTL client bindings outside them are routed clients wearing
+the gateway MAC and are dropped. `ftl_next_hop_macs` lists router
+MACs whose bindings are always excluded. Without
+`ftl_direct_networks`, only a count-based fallback (one MAC seen
+with many IPs, threshold 8) guards attribution — on a small VLAN
+that alone cannot exclude gateway-MAC misattribution. Verify
+identity in real notifications before enabling activeban
+reporting; `--label` shows the learned table, not every resolver
+decision.
+
+
 A MAC is only visible inside its own L2 segment, so once the LAN is
 split into VLANs, clients behind the router reach the Pi-hole with an
 IP only. Dynamic IPv6 addresses (SLAAC / privacy / DHCPv6) are not in
@@ -201,9 +214,10 @@ is observed under its own MAC.
 
 If the activeban bridge is enabled, the whole response chain can be
 tested end to end (DNS observation → detection → report → ban → LLM
-review → release) with no new listener: open
-`http://canary.activeban.invalid/` on any device that uses the
-Pi-hole. The lookup fails (`.invalid` never resolves); drift2alert
+review → release) with no new listener: query a unique subdomain (e.g. `x1.canary.activeban.invalid`)
+from a MAC-identified, non-protected test device that actually
+uses the Pi-hole; a real ban is applied, and the receiver needs
+the `test` class, this detector's prompt and a permitted executor. The lookup fails (`.invalid` never resolves); drift2alert
 sees the query and reports it as `trigger: "canary"`, TTL 300 s.
 Without the bridge, the probe name is just an ordinary failed lookup
 and nothing is reported.
@@ -221,11 +235,19 @@ The probe's design and the receiving side are specified in §7
   with activeban's vendored `everytrust_resolver.py` (headers differ;
   run it after editing either copy, `--check` to verify)
 - `fastlane.py` — the 5-minute tripwire lane (canary + NX bursts)
+- `decoy_sensor.py` — standalone port-scan decoy sensor
+  (`enabled_sensors: portscan`; can run without the DNS lane).
+  Reads `DECOY:` nftables log lines from the journal (needs journal
+  read permission), reports immediately on ban-class ports and when
+  distinct touched ports reach the scan threshold across classes,
+  via a dedicated SSH forced-command receiver on the activeban
+  host. This is a current companion, not the roadmap's general
+  firewall-drop-log sensor.
 - `pihole_collect.py` — the on-node collector (read-only FTL queries)
 - `intel_fetch.py` — daily threat-intel list refresh with sanity gates
 - `prompts/activeban-verify-drift2alert.md` — the detector-specific
   LLM verification rules for drift2alert/fastlane reports, deployed
-  to the activeban host (see step 7 below)
+  to the activeban host (see the README Quick start)
 - `tests/` — the test suite (run each `tests/test_*.py` directly)
 - `dns_audit.py` — a one-shot full-history audit: cross-checks the
   whole FTL retention window (e.g. 91 days) against threat-intel and

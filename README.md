@@ -51,9 +51,10 @@ needs no threat feed and no staffed SOC to interpret.
 - **Not an IDS/IPS.** It does not inspect payloads or block traffic;
   it reads DNS aggregates and speaks up. Blocking, if wanted, is
   activeban's job.
-- **Not a discovery tool that cries wolf.** New devices and new
-  destinations are recorded, not alarmed. *Quantitatively abnormal*
-  is the alarm condition.
+- **Not a discovery tool that cries wolf.** Discovery signals
+  (new device, new destination, unresolved address) are notified
+  under suppression rules but never reported to activeban.
+  *Quantitatively abnormal* is the ban-report condition.
 - **Not proof of identity.** MAC-keyed attribution is strong
   evidence, not proof; randomized and spoofed MACs are a stated
   limit (see [`docs/design.md`](docs/design.md)).
@@ -73,6 +74,7 @@ IP does not inherit another device's history):
 | `NEW_PAIR_BURST` | A machine-like device touched an abnormal *number* of new destinations in 24 h (one-shot-each spray that per-pair detection misses). Bridge-reported only once the identity is 7+ days old: a younger identity has no established destinations by definition, so its first-day all-new traffic is not a burst (it is still notified) | **Yes** (configurable) |
 | `INTEL` | A destination touched in the last 24 h matches a threat-intel domain list (optional; use high-precision malware/C2/phishing feeds only) | **Yes** (configurable) |
 | `TREND` | Query volume or new-destination count keeps rising across 10-day buckets (slow-drift poisoning that short-window comparisons absorb into the baseline). Machine-like devices only, known for 40+ days | No — notify only |
+| `UNRESOLVED_*` | Traffic from an address that cannot be attributed to a MAC (appearance / new destination) | No — notify only; never used for per-MAC learning while unresolved |
 | canary | A query for `*.canary.activeban.invalid` | **Yes** (test probe) |
 
 The `INTEL` check deliberately ignores `first_seen`: a C2 domain that
@@ -126,18 +128,25 @@ limits, the canary probe and the companion programs are detailed in
 
 ## Quick start
 
-Shortcut: `sh install.sh` (run as the user who will run the monitor)
-creates the config and state directories, copies the example config,
-and generates + installs the systemd units with your user name and
-install path substituted. Steps 2, 3 and 6 below are what it does;
-the rest is the same either way.
+Order matters: `install.sh` enables timers for the sensors in the
+current config immediately, so configure and bootstrap **before**
+running it (or stop already-running timers first). It creates the
+config/state directories, copies the example config only if none
+exists, and generates + installs the systemd units.
 
 1. Python 3 on the monitoring host; SSH access to your Pi-hole
    node(s) for a user that can read the FTL database (or use sudo:
    `use_sudo`).
 2. Copy `examples/config.example.json` to
    `~/.config/drift2alert/config.json` and set `nodes`, `ssh_user`,
-   `ftl_db`. (`DRIFT2ALERT_CONFIG` overrides the path.)
+   `ftl_db`. (`DRIFT2ALERT_CONFIG` overrides the path.) Verify SSH
+   and FTL read access (non-interactive sudo if `use_sudo`) before
+   going further. **VLAN / multi-segment networks:** MAC attribution
+   across segments needs `lease_feed` enabled with its collector
+   and CIDR / next-hop-MAC settings, plus `ftl_direct_networks` —
+   see [`docs/design.md`](docs/design.md). Decide this before
+   bootstrap; without it, routed traffic can be misattributed to
+   the gateway MAC. Keep `activeban.enabled` off for now.
 3. Optionally copy `examples/nextcloud-config.example.json` to
    `~/.config/drift2alert/nextcloud.json` (or set
    `DRIFT2ALERT_NEXTCLOUD_CONFIG`) for Talk notifications; without it,
@@ -147,25 +156,38 @@ the rest is the same either way.
    "Living room bulb" instead of an IP. Key by MAC: IPs rot under
    DHCP, and a stale IP→name map misidentifies devices in security
    notifications.
-5. Seed the baseline (no notifications are sent):
+5. Seed the baseline — first install only. `--bootstrap` deletes
+   and rebuilds baseline/alert state from up to 30 days of FTL
+   logs; learning is limited by FTL retention and by how far back
+   identity attribution reaches, so 30 days of logs does not
+   guarantee 30 days of per-MAC learning. Re-running it is
+   re-learning, not a refresh.
 
    ```sh
-   python3 drift2alert.py --bootstrap   # builds 30 days of baseline
-   python3 drift2alert.py --dry-run     # preview what would fire now
-   python3 drift2alert.py               # a normal run
+   python3 drift2alert.py --bootstrap
+   python3 drift2alert.py --dry-run   # no sending, but learning state is committed
+   python3 drift2alert.py             # a normal run
    ```
 
-6. Run it every 30 minutes (the `drift2alert.timer` unit template is
-   in `systemd/`; `install.sh` generates the real unit from it).
-   If notification delivery fails, the run exits non-zero **without
-   advancing state**, so the next run retries — alerts are not lost.
+   Check the notifications identify devices correctly before
+   enabling any reporting.
+6. Now run `sh install.sh` to install and enable the timers
+   (30-minute main lane etc.). Detection state and the bridge
+   outbox are committed before delivery; if Talk delivery fails,
+   the message is spooled and retried next run, and the run exits
+   non-zero. Talk and activeban reporting succeed or fail
+   independently. This is retry, not a delivery guarantee.
 7. Optional — to also report to an activeban host: in `config.json`,
    set `activeban.enabled` and `activeban.ssh_host` to that host's
    forced-command account (see §2 of
    [activeban's integration guide](https://github.com/kure1919/activeban/blob/main/docs/integration.md)),
-   and deploy the receiver there. Start with the canary: query
-   `canary.activeban.invalid` from a test device and watch the full
-   loop fire. drift2alert works exactly the same with this left off.
+   and deploy the receiver there. Test with the canary from a
+   MAC-identified, non-protected test device that actually queries
+   Pi-hole (a unique subdomain per attempt, e.g.
+   `x1.canary.activeban.invalid`): the receiver needs the `test`
+   class, this detector's prompt, and a permitted executor, and a
+   real ban will be applied. See activeban's integration guide §7.
+   drift2alert works exactly the same with this left off.
 
    Also deploy the detector-specific verification prompt,
    `prompts/activeban-verify-drift2alert.md` from this repo, to the
@@ -215,6 +237,14 @@ What you do with the aggregates is your responsibility.
   sensor that learns each device's DNS baseline and reports
   deviations from it. This project was renamed (lanlookout →
   drift2alert) so the two are not confused with each other.
+
+## Companions
+
+This repo also ships a standalone **decoy port-scan sensor**
+(`decoy_sensor.py`, `enabled_sensors: portscan`) that can run on a
+host without the DNS lane. It is a current companion, distinct from
+the roadmap's general firewall-log sensor. Contract and operating
+conditions: [`docs/design.md`](docs/design.md).
 
 ## Roadmap
 
